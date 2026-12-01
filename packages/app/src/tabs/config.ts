@@ -6,6 +6,7 @@ import type {
   RoutersConfig,
 } from '@pdf2skill/sdk';
 import { fetchModels, getKeys, getServerConfig, saveServerConfig, setKey } from '../api/backend';
+import type { EnvKeyStatus, KeyStatus } from '../api/backend';
 import { enhanceModelInputs } from '../ui/combobox';
 import { $, checked, escapeHtml, errInfoOf, setChecked, setVal, showToast, val } from '../ui/dom';
 import { enhanceSelects, syncSelect } from '../ui/dropdown';
@@ -62,12 +63,53 @@ function effortOptionsHtml(current: string): string {
 let mineruMode: 'local' | 'remote' = 'local';
 const modelCache = new Map<string, string[]>();
 const pendingDeletes = new Set<string>();
-let keyStatus: Record<string, { api_key_env: string; api_key_set: boolean; api_key_preview: string }> = {};
+let keyStatus: Record<string, KeyStatus> = {};
+let envKeyStatus: Record<string, EnvKeyStatus> = {};
+let keyStatusLoaded = false;
 
 let pdf2skill: Pdf2Skill;
 
 function sdk(): Pdf2Skill {
   return pdf2skill;
+}
+
+/** Server-registered status, or .env status for a browser-only provider. */
+function keyStatusFor(name: string): {
+  info?: KeyStatus;
+  envVar: string;
+  registered: boolean;
+} {
+  const cfg = sdk().getConfig().providers[name];
+  const info = keyStatus[name];
+  const envVar = info?.api_key_env || cfg?.api_key_env || `${name.toUpperCase()}_API_KEY`;
+  if (info) return { info, envVar, registered: true };
+  const envInfo = envKeyStatus[envVar];
+  return {
+    info: envInfo
+      ? {
+          api_key_env: envVar,
+          api_key_set: envInfo.api_key_set,
+          api_key_preview: envInfo.api_key_preview,
+        }
+      : undefined,
+    envVar,
+    registered: false,
+  };
+}
+
+function keyBadgeHtml(name: string): string {
+  if (!keyStatusLoaded) {
+    return '<span class="key-badge key-checking">检查中…</span>';
+  }
+  const { info, registered } = keyStatusFor(name);
+  if (!registered) {
+    return info?.api_key_set
+      ? `<span class="key-badge key-unsynced" title="Key 已写入本机 .env，但该 Provider 尚未保存到服务端；请先点「保存配置」"><i class="ph ph-warning"></i>已设置（未同步）</span>`
+      : `<span class="key-badge key-unsynced" title="该 Provider 尚未保存到服务端；请先点「保存配置」"><i class="ph ph-warning"></i>未同步到服务端</span>`;
+  }
+  return info?.api_key_set
+    ? `<span class="key-badge key-set"><i class="ph ph-check"></i>${escapeHtml(info.api_key_preview || '已设置')}</span>`
+    : `<span class="key-badge key-missing"><i class="ph ph-x"></i>未设置 Key</span>`;
 }
 
 // ── Error banner ──────────────────────────────────────────────────
@@ -96,10 +138,7 @@ function renderProviderRows(): void {
   container.innerHTML = Object.keys(providers)
     .map((name) => {
       const cfg = providers[name];
-      const info = keyStatus[name] || {};
-      const badge = info.api_key_set
-        ? `<span class="key-badge key-set"><i class="ph ph-check"></i>${escapeHtml(info.api_key_preview || '已设置')}</span>`
-        : `<span class="key-badge key-missing"><i class="ph ph-x"></i>未设置 Key</span>`;
+      const badge = keyBadgeHtml(name);
       const modelFields = MODEL_KEYS.map((k) => {
         const effortKey = EFFORT_KEYS[k];
         return (
@@ -353,6 +392,8 @@ async function loadKeyStatus(): Promise<void> {
   try {
     const data = await getKeys();
     keyStatus = data.providers || {};
+    envKeyStatus = data.env_keys || {};
+    keyStatusLoaded = true;
 
     // MinerU key badge
     const muKeyBadge = $('mu-key-badge');
@@ -369,20 +410,32 @@ async function loadKeyStatus(): Promise<void> {
     section.innerHTML = '';
     const cfg = sdk().getConfig();
     for (const name of Object.keys(cfg.providers)) {
-      const info = keyStatus[name];
-      const envVar = info?.api_key_env || cfg.providers[name].api_key_env || `${name.toUpperCase()}_API_KEY`;
+      const { info, envVar, registered } = keyStatusFor(name);
       const set = !!info?.api_key_set;
       const preview = info?.api_key_preview || '';
+      const badge = !registered
+        ? set
+          ? '<span class="key-badge key-unsynced"><i class="ph ph-warning"></i>已设置（未同步）</span>'
+          : '<span class="key-badge key-unsynced"><i class="ph ph-warning"></i>未同步到服务端</span>'
+        : set
+          ? `<span class="key-badge key-set"><i class="ph ph-check"></i>${escapeHtml(preview || '已设置')}</span>`
+          : '<span class="key-badge key-missing"><i class="ph ph-x"></i>未设置</span>';
       const row = document.createElement('div');
       row.className = 'key-row';
-      row.innerHTML = `
-        <strong>${escapeHtml(name)}</strong>
-        <span class="key-badge ${set ? 'key-set' : 'key-missing'}">${set ? '<i class="ph ph-check"></i>' + escapeHtml(preview) : '<i class="ph ph-x"></i>未设置'}</span>
-        <input type="password" placeholder="输入 ${escapeHtml(envVar)}" style="max-width:240px">
-        <button class="btn btn-sm btn-primary">设置</button>`;
+      row.innerHTML =
+        `<strong>${escapeHtml(name)}</strong>` +
+        badge +
+        `<input type="password" placeholder="输入 ${escapeHtml(envVar)}" style="max-width:240px">` +
+        '<button class="btn btn-sm btn-primary">设置</button>' +
+        (registered ? '' : '<span class="key-row-hint">先点「保存配置」把 Provider 注册到服务端</span>');
       const input = row.querySelector('input')!;
-      row.querySelector('button')!.addEventListener('click', () => {
-        void applySetKey(envVar, input);
+      const submit = () => void applySetKey(envVar, input, name);
+      row.querySelector('button')!.addEventListener('click', submit);
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submit();
+        }
       });
       section.appendChild(row);
     }
@@ -394,14 +447,29 @@ async function loadKeyStatus(): Promise<void> {
   }
 }
 
-async function applySetKey(envVar: string, input: HTMLInputElement): Promise<void> {
-  if (!input.value) return;
+async function applySetKey(
+  envVar: string,
+  input: HTMLInputElement,
+  providerName?: string,
+): Promise<void> {
+  const value = input.value.trim();
+  if (!value) {
+    showToast('请先输入 API Key', 'error');
+    input.focus();
+    return;
+  }
   try {
-    await setKey(envVar, input.value);
+    const res = await setKey(envVar, value);
     input.value = '';
     modelCache.clear();
-    showToast('Key 已写入 .env 并生效');
     await loadKeyStatus();
+    if (providerName && !keyStatus[providerName]) {
+      showToast('Key 已写入 .env；该 Provider 尚未保存到服务端，请先点「保存配置」', 'error');
+    } else if (res.persisted === false) {
+      showToast('Key 已生效，但未能写入 .env，重启后会丢失', 'error');
+    } else {
+      showToast('Key 已写入 .env 并生效');
+    }
   } catch (e) {
     showSaveError(e);
   }
@@ -580,7 +648,13 @@ export function setupConfigTab(sdkInstance: Pdf2Skill): void {
   $('btn-import-providers').addEventListener('click', () => void importFromServer());
   $('mode-local').addEventListener('click', () => setMinerUMode('local'));
   $('mode-remote').addEventListener('click', () => setMinerUMode('remote'));
-  $('btn-set-mu-key').addEventListener('click', () => {
-    void applySetKey('MINERU_API_KEY', $('mu-api-key') as HTMLInputElement);
+  const mineruKeyInput = $('mu-api-key') as HTMLInputElement;
+  const submitMineruKey = () => void applySetKey('MINERU_API_KEY', mineruKeyInput);
+  $('btn-set-mu-key').addEventListener('click', submitMineruKey);
+  mineruKeyInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitMineruKey();
+    }
   });
 }

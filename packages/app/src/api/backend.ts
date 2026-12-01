@@ -61,9 +61,16 @@ export interface KeyStatus {
   api_key_preview: string;
 }
 
+export interface EnvKeyStatus {
+  api_key_set: boolean;
+  api_key_preview: string;
+}
+
 export interface KeysResult {
   ok: boolean;
   providers: Record<string, KeyStatus>;
+  /** Project-scoped env vars (including keys for not-yet-synced providers). */
+  env_keys: Record<string, EnvKeyStatus>;
   mineru: { api_key_set: boolean; api_key_preview: string };
 }
 
@@ -71,7 +78,10 @@ export function getKeys(): Promise<KeysResult> {
   return api<KeysResult>('/api/keys');
 }
 
-export function setKey(envVar: string, value: string): Promise<{ ok: boolean }> {
+export function setKey(
+  envVar: string,
+  value: string,
+): Promise<{ ok: boolean; persisted?: boolean }> {
   return api('/api/keys', { method: 'POST', body: JSON.stringify({ env_var: envVar, value }) });
 }
 

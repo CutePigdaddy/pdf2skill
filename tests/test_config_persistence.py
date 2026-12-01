@@ -98,6 +98,53 @@ def test_set_key_writes_env_and_process(monkeypatch, client, files):
     os.environ.pop("NEWPROV_API_KEY", None)
 
 
+def test_keys_reports_unregistered_env_keys(monkeypatch, client, files):
+    monkeypatch.delenv("QODER_API_KEY", raising=False)
+
+    resp = client.post(
+        "/api/keys", json={"env_var": "QODER_API_KEY", "value": "sk-qoder-1234"}
+    )
+
+    assert resp.status_code == 200
+    data = client.get("/api/keys").json()
+    assert "qoder" not in data["providers"]
+    assert data["env_keys"]["QODER_API_KEY"]["api_key_set"] is True
+    assert data["env_keys"]["QODER_API_KEY"]["api_key_preview"] == "sk-q****"
+    os.environ.pop("QODER_API_KEY", None)
+
+
+def test_keys_reads_persisted_env_file(monkeypatch, client, files):
+    _, env = files
+    with env.open("a", encoding="utf-8") as f:
+        f.write("FILEONLY_API_KEY=file-secret\n")
+    monkeypatch.delenv("FILEONLY_API_KEY", raising=False)
+
+    data = client.get("/api/keys").json()
+
+    assert data["env_keys"]["FILEONLY_API_KEY"]["api_key_set"] is True
+    assert data["env_keys"]["FILEONLY_API_KEY"]["api_key_preview"] == "file****"
+
+
+def test_keys_matches_synthesized_provider_env(monkeypatch, client, files):
+    settings, _ = files
+    data = yaml.safe_load(settings.read_text(encoding="utf-8"))
+    data["llm"]["providers"]["customprov"] = {
+        "base_url": "https://api.example.com/v1",
+        "api_key_env": "CUSTOM_KEY",
+    }
+    settings.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    monkeypatch.delenv("CUSTOM_KEY", raising=False)
+    monkeypatch.setenv("CUSTOMPROV_API_KEY", "sk-synth-1234")
+
+    got = client.get("/api/keys").json()
+
+    assert got["providers"]["customprov"]["api_key_set"] is True
+    assert got["providers"]["customprov"]["api_key_preview"] == "sk-s****"
+    assert got["env_keys"]["CUSTOMPROV_API_KEY"]["api_key_set"] is True
+
+
 def test_set_key_creates_missing_env(monkeypatch, client, files):
     _, env = files
     env.unlink()

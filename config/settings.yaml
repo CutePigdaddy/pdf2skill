@@ -21,23 +21,31 @@ llm:
       chunking_reasoning_effort: ''
       peeling_reasoning_effort: ''
       skill_engine_reasoning_effort: ''
-    deepseek:
-      base_url: https://api.deepseek.com/v1
-      api_key_env: DEEPSEEK_API_KEY
-      chunking_model: deepseek-chat
-      peeling_model: deepseek-chat
-      skill_engine_model: deepseek-chat
+    qoder:
+      base_url: https://sg.pigdaddy.xyz/v1
+      api_key_env: QODER_API_KEY
+      chunking_model: Qwen4-Max
+      peeling_model: DeepSeek-Flash
+      skill_engine_model: DeepSeek-Flash
       chunking_reasoning_effort: ''
       peeling_reasoning_effort: ''
       skill_engine_reasoning_effort: ''
-  # Web UI keys and CLI fallback keys are kept in sync.
+    nova:
+      base_url: http://token.njunova.com:8317/v1
+      api_key_env: NOVA_API_KEY
+      chunking_model: glm-5.1
+      peeling_model: MiniMax-M2.5
+      skill_engine_model: MiniMax-M2.5
+      chunking_reasoning_effort: ''
+      peeling_reasoning_effort: ''
+      skill_engine_reasoning_effort: ''
   routers:
-    chunking: siliconflow
-    peeling: siliconflow
-    skillEngine: siliconflow
-    chunking_provider: siliconflow
-    peeling_provider: siliconflow
-    skill_engine_provider: siliconflow
+    chunking: qoder
+    peeling: qoder
+    skillEngine: qoder
+    chunking_provider: qoder
+    peeling_provider: qoder
+    skill_engine_provider: qoder
 mineru:
   api_mode: remote
   language: ch

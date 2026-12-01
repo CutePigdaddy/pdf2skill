@@ -907,6 +907,9 @@ input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
 .key-badge i[class^='ph '] { font-size: 12px; }
 .key-set { background: var(--success-bg); color: var(--success); }
 .key-missing { background: var(--error-bg); color: var(--error); }
+.key-unsynced { background: var(--warning-bg); color: var(--warning); }
+.key-checking { background: var(--surface-soft); color: var(--muted); }
+.key-row-hint { color: var(--warning); font-size: 12px; }
 
 /* ── Segmented toggle (MinerU mode) ─────────────────────────────── */
 .toggle-row {
@@ -1366,6 +1369,7 @@ input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
   gap: var(--space-md);
 }
 .log-head h3 { margin: 0; }
+.log-hint { color: var(--muted); font-size: 11.5px; }
 .log-detail-toggle {
   margin-left: auto;
   display: inline-flex;

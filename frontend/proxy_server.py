@@ -39,7 +39,7 @@ from urllib.parse import urlparse
 
 import requests
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -532,29 +532,61 @@ def list_models(provider: str = ""):
     return {"ok": True, "provider": provider, "models": models[:200], "count": len(models)}
 
 
-# ── API keys (masked status + in-memory set) ────────────────────────
+# ── API keys (masked status + persisted set) ────────────────────────
+
+def _env_file_values() -> dict:
+    """Values present in the project .env; malformed files must not break status."""
+    try:
+        if not ENV_PATH.exists():
+            return {}
+        return {k: v for k, v in dotenv_values(ENV_PATH).items() if v is not None}
+    except Exception:
+        return {}
+
 
 @app.get("/api/keys")
 def get_keys():
     data = _load_settings()
-    providers = data.get("llm", {}).get("providers", {})
+    providers = data.get("llm", {}).get("providers", {}) or {}
+    file_values = _env_file_values()
+
+    def value_for(env_var: str) -> str:
+        if not env_var:
+            return ""
+        return os.getenv(env_var) or file_values.get(env_var, "")
 
     def mask(val: str) -> str:
         return val[:4] + "****" if len(val) > 4 else ("****" if val else "")
 
+    # Expose status for project-scoped key variables only: .env *_API_KEY
+    # entries plus env names registered in settings.yaml. This lets the UI
+    # show keys set for browser-local providers that are not saved yet.
+    env_names = {k for k in file_values if k.endswith("_API_KEY")}
+    for name, cfg in providers.items():
+        if cfg.get("api_key_env"):
+            env_names.add(cfg["api_key_env"])
+        env_names.add(f"{name.upper().replace('-', '_')}_API_KEY")
+    env_names.add("MINERU_API_KEY")
+    env_keys = {}
+    for env_var in sorted(env_names):
+        val = value_for(env_var)
+        env_keys[env_var] = {"api_key_set": bool(val), "api_key_preview": mask(val)}
+
     keys = {}
     for name, cfg in providers.items():
         env_var = cfg.get("api_key_env", "")
-        val = os.getenv(env_var, "")
+        synthesized = f"{name.upper().replace('-', '_')}_API_KEY"
+        val = value_for(synthesized) or value_for(env_var)
         keys[name] = {
             "api_key_env": env_var,
             "api_key_set": bool(val),
             "api_key_preview": mask(val),
         }
-    mineru_val = os.getenv("MINERU_API_KEY", "")
+    mineru_val = value_for("MINERU_API_KEY")
     return {
         "ok": True,
         "providers": keys,
+        "env_keys": env_keys,
         "mineru": {"api_key_set": bool(mineru_val), "api_key_preview": mask(mineru_val)},
     }
 
