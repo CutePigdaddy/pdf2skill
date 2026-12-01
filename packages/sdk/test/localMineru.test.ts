@@ -58,4 +58,27 @@ describe('LocalMinerUClient.process', () => {
     expect((err as Pdf2SkillError).code).toBe('MINERU_LOCAL_CONN');
     expect((err as Pdf2SkillError).advice).toBe('检查服务');
   });
+
+  it('maps a proxy error that arrives as HTTP 200 + JSON envelope', async () => {
+    const client = clientWithFetch(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: {
+              ok: false,
+              error: { code: 'MINERU_LOCAL_PREDICT', message: '本地 MinerU 解析失败: boom', advice: '检查服务日志' },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const root = mockOpfsRoot();
+
+    const err = await client.process(new Uint8Array([1]), 'book.pdf', root).catch((e) => e);
+
+    expect(err).toBeInstanceOf(Pdf2SkillError);
+    expect((err as Pdf2SkillError).code).toBe('MINERU_LOCAL_PREDICT');
+    expect((err as Pdf2SkillError).message).toBe('本地 MinerU 解析失败: boom');
+    expect((err as Pdf2SkillError).advice).toBe('检查服务日志');
+  });
 });
