@@ -1,4 +1,5 @@
 import type {
+  InputIdentity,
   JobMeta,
   JobSummary,
   OutputFile,
@@ -18,6 +19,7 @@ import { SKILL_NAME_RULES, validateSkillName } from './naming';
 import type { LlmTransport } from './stages/llmTransport';
 import type { LlmStage } from './llm/llmClient';
 import { runPipeline } from './pipeline';
+import { assertInputIdentity, inspectInput } from './input/identity';
 import { exportJobZip, exportSkillZipBundle } from './export/zip';
 import {
   ensureDir,
@@ -307,33 +309,60 @@ export class Pdf2Skill {
       }
     }
 
-    const controller = new AbortController();
-    this.abortController = controller;
-    if (options.signal) {
-      options.signal.addEventListener('abort', () => controller.abort(), { once: true });
-    }
-
     const jobId = outputName ?? Pdf2Skill.jobIdFor(input.name);
-    const jobs = await this.jobsDir();
-    const jobRoot = await ensureDir(jobs, jobId);
-    this.runningJobId = jobId;
-
-    // Preserve the existing job's stage history; only stamp the input name.
-    const meta: JobMeta = (await this.readJobMeta(jobRoot).catch(() => null)) ?? {
-      jobId,
-      inputName: input.name,
-      completedStages: [],
-      updatedAt: 0,
-    };
-    meta.inputName = input.name;
-    truncateCompletedStages(meta, options.fromStage, !!options.restart);
-    meta.updatedAt = Date.now();
-    await this.writeJobMeta(jobRoot, meta);
-
+    const controller = new AbortController();
+    const externalSignal = options.signal;
+    const forwardAbort = () => controller.abort();
+    this.abortController = controller;
     try {
-      const result = await this.execute(jobRoot, input, { ...options, outputName }, controller.signal, meta);
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener('abort', forwardAbort, { once: true });
+        }
+      }
+
+      const bytes = new Uint8Array(await input.file.arrayBuffer());
+      const identity = await inspectInput(input.kind, input.name, bytes);
+
+      const jobs = await this.jobsDir();
+      const existingJob = await getDir(jobs, jobId);
+      const jobRoot = existingJob ?? (await ensureDir(jobs, jobId));
+
+      // Preserve the existing job's stage history; only stamp the input name.
+      const meta: JobMeta = (await this.readJobMeta(jobRoot).catch(() => null)) ?? {
+        jobId,
+        inputName: input.name,
+        completedStages: [],
+        updatedAt: 0,
+      };
+
+      const checkpoint = new CheckpointManager(jobRoot);
+      await checkpoint.load();
+      assertInputIdentity(checkpoint.getInputIdentity(), identity, {
+        restart: !!options.restart,
+        hasExistingWork: !!existingJob || checkpoint.hasProgress(),
+      });
+
+      meta.inputName = input.name;
+      truncateCompletedStages(meta, options.fromStage, !!options.restart);
+      meta.updatedAt = Date.now();
+      await this.writeJobMeta(jobRoot, meta);
+
+      this.runningJobId = jobId;
+      const result = await this.execute(
+        jobRoot,
+        input,
+        { ...options, outputName },
+        controller.signal,
+        meta,
+        bytes,
+        identity,
+      );
       return { jobId, ...result };
     } finally {
+      externalSignal?.removeEventListener('abort', forwardAbort);
       this.abortController = null;
       this.runningJobId = null;
     }
@@ -412,14 +441,15 @@ export class Pdf2Skill {
     options: RunOptions,
     signal: AbortSignal,
     meta: JobMeta,
+    bytes?: Uint8Array,
+    identity?: InputIdentity,
   ): Promise<Omit<RunResult, 'jobId'>> {
     const { config } = this;
-    const bytes = new Uint8Array(await input.file.arrayBuffer());
     try {
       const result = await runPipeline({
         jobRoot,
         config,
-        input: { kind: input.kind, bytes, filename: input.name },
+        input: { kind: input.kind, bytes, filename: input.name, identity },
         outputName: options.outputName,
         fromStage: options.fromStage,
         restart: options.restart,

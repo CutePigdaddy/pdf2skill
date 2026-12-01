@@ -4,7 +4,6 @@ Locks in: --restart and --from-stage must cascade-clear the Stage 4
 sub-checkpoint (stale id-keyed summaries) and, for pdf_conversion, the
 Stage 1 outputs that gate its existence check.
 """
-from pathlib import Path
 
 from main import _clear_skill_checkpoint, _clear_stage1_artifacts
 

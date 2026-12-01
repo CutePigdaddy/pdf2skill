@@ -6,9 +6,9 @@ from pathlib import Path
 # Add project root to Python path
 sys.path.append(str(Path(__file__).parent))
 
-from config.config import config
-from utils.logger import logger, PDF2SkillsException
+from utils.logger import logger
 from utils.checkpoint import CheckpointManager
+from utils.input_guard import InputMismatchError, InputValidationError, inspect_input
 from core.pdf_processor import PDFProcessor
 from core.llm_chunker import LLMChunker
 from core.tree_merger import TreeMerger, ChunkNode
@@ -36,6 +36,21 @@ def _clear_peeling_cache(out_dir: Path, reason: str):
     if cache_dir.is_dir():
         shutil.rmtree(cache_dir, ignore_errors=True)
         logger.info(f"{reason}: removed peeling cache")
+
+
+_EXISTING_ARTIFACTS = (
+    ".checkpoint.json",
+    "full.md",
+    "input.md",
+    "full_chunks_original",
+    "full_chunks",
+    "generated_skills",
+    "peeling_cache",
+)
+
+
+def _has_existing_pipeline_artifacts(out_dir: Path) -> bool:
+    return any((out_dir / name).exists() for name in _EXISTING_ARTIFACTS)
 
 
 def _clear_stage1_artifacts(out_dir: Path, reason: str):
@@ -77,11 +92,27 @@ def run_pipeline(pdf_path: str, output_dir: str, from_stage: str = None, restart
         restart: If ``True``, clear all checkpoint data and run from scratch.
     """
     logger.info(f"Starting pipeline for {pdf_path}")
-    pdf_file = Path(pdf_path)
+    input_identity = inspect_input(pdf_path)
+    pdf_file = input_identity.path
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     
     checkpoint = CheckpointManager(out_dir)
+    recorded_input = checkpoint.get_input_identity()
+    if (
+        recorded_input is not None
+        and recorded_input != input_identity.to_metadata()
+        and not restart
+    ):
+        raise InputMismatchError(
+            f"输入内容与已有任务不匹配，拒绝复用旧 checkpoint: {pdf_file}"
+        )
+    if recorded_input is None and not restart:
+        if checkpoint.has_progress() or _has_existing_pipeline_artifacts(out_dir):
+            raise InputMismatchError(
+                "已有任务缺少输入指纹，无法安全续跑；请使用 --restart 明确清空后重跑"
+            )
+        checkpoint.set_input_identity(input_identity.to_metadata())
 
     if restart:
         checkpoint.clear_all()
@@ -90,6 +121,7 @@ def run_pipeline(pdf_path: str, output_dir: str, from_stage: str = None, restart
         _clear_stage1_artifacts(out_dir, "--restart")
         _clear_skill_checkpoint(out_dir, "--restart")
         _clear_peeling_cache(out_dir, "--restart")
+        checkpoint.set_input_identity(input_identity.to_metadata())
         logger.info("--restart: all checkpoint data cleared")
     elif from_stage:
         checkpoint.reset_from_stage(from_stage)
@@ -114,7 +146,16 @@ def run_pipeline(pdf_path: str, output_dir: str, from_stage: str = None, restart
         checkpoint.reset_from_stage("llm_chunking")
 
     # 1. PDF -> Markdown
-    if not checkpoint.is_stage_completed("pdf_conversion"):
+    if input_identity.kind == "markdown":
+        logger.info("--- Stage 1: Markdown input ---")
+        md_file = pdf_file
+        stage_data = checkpoint.get_stage_data("pdf_conversion") or {}
+        if (
+            not checkpoint.is_stage_completed("pdf_conversion")
+            or stage_data.get("md_file") != str(md_file)
+        ):
+            checkpoint.mark_stage_completed("pdf_conversion", {"md_file": str(md_file)})
+    elif not checkpoint.is_stage_completed("pdf_conversion"):
         logger.info("--- Stage 1: PDF to Markdown ---")
         processor = PDFProcessor()
         md_file = processor.process(pdf_file, out_dir)
@@ -180,7 +221,7 @@ def run_pipeline(pdf_path: str, output_dir: str, from_stage: str = None, restart
 def main():
     """CLI entry point. Handles onboarding and delegates to ``run_pipeline``."""
     parser = argparse.ArgumentParser(description="PDF2Skills v2 - Refactored Pipeline")
-    parser.add_argument("pdf_path", type=str, nargs='?', help="Path to the PDF file")
+    parser.add_argument("pdf_path", type=str, nargs='?', help="Path to the PDF or Markdown file")
     parser.add_argument("--output", type=str, default="outputs", help="Output directory")
     parser.add_argument("--setup", action="store_true", help="Run the onboarding wizard to configure settings")
     resume_group = parser.add_mutually_exclusive_group()
@@ -206,6 +247,9 @@ def main():
     except KeyboardInterrupt:
         logger.warning("用户中断执行 (Ctrl+C) — 已保存的 checkpoint 数据不会丢失，重新运行将从断点继续")
         sys.exit(130)
+    except InputValidationError as e:
+        logger.error(f"输入错误: {e}")
+        sys.exit(1)
     except ValueError as e:
         # Config/auth errors from LLMClient — already have friendly messages
         logger.error(f"配置错误: {e}")

@@ -20,6 +20,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 # Fix Windows console encoding for Chinese + special chars
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -39,7 +41,6 @@ if sys.platform == "win32":
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from dotenv import load_dotenv
 load_dotenv(PROJECT_ROOT / ".env")
 
 # -- Configuration -----------------------------------------------------------
@@ -194,7 +195,7 @@ def main():
     peel_provider = config.get("llm.routers.peeling_provider", "")
     skill_provider = config.get("llm.routers.skill_engine_provider", "")
 
-    print(f"\n[CONFIG]")
+    print("\n[CONFIG]")
     print(f"   MinerU:     {mineru_mode}")
     print(f"   Chunking:   {chunk_provider} -> {config.get(f'llm.providers.{chunk_provider}.chunking_model', '?')}")
     print(f"   Peeling:    {peel_provider} -> {config.get(f'llm.providers.{peel_provider}.peeling_model', '?')}")
@@ -223,7 +224,7 @@ def main():
     # -- Run pipeline --------------------------------------------------------
     from core.pdf_processor import PDFProcessor
     from core.llm_chunker import LLMChunker
-    from core.tree_merger import TreeMerger, ChunkNode
+    from core.tree_merger import TreeMerger
     from core.skill_engine import SkillEngine
 
     total_start = time.time()
@@ -296,7 +297,7 @@ def main():
         print(f"[OK] {t1 - t0:.1f}s | {total_leaves} leaf chunks{error_tag}")
 
         if verbose:
-            print(f"\n   Chunk tree:")
+            print("\n   Chunk tree:")
             print_tree(master_root, indent=2)
 
         # -- Stage 4: Skill Generation ---------------------------------------
@@ -326,12 +327,12 @@ def main():
             if skill_md.exists():
                 skill_content = skill_md.read_text(encoding="utf-8")
                 lines = skill_content.splitlines()
-                print(f"\n   --- SKILL.md preview ---")
+                print("\n   --- SKILL.md preview ---")
                 for line in lines[:20]:
                     print(f"   {line}")
                 if len(lines) > 20:
                     print(f"   ... ({len(lines) - 20} more lines)")
-            print(f"\n   Output files:")
+            print("\n   Output files:")
             list_output_files(output_dir)
 
     except KeyboardInterrupt:
@@ -345,7 +346,7 @@ def main():
         traceback.print_exc()
 
         if output_dir.exists():
-            print(f"\n[PARTIAL] Output generated so far:")
+            print("\n[PARTIAL] Output generated so far:")
             list_output_files(output_dir)
         tee.close()
         sys.exit(1)

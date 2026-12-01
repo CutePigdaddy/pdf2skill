@@ -83,6 +83,31 @@ class CheckpointManager:
         self.save()
         logger.info(f"Checkpoint saved: Stage '{stage_name}' completed.")
 
+    def has_progress(self) -> bool:
+        """True when the checkpoint records any completed stage or stage data."""
+        return bool(self.state.get("completed_stages")) or bool(self.state.get("data"))
+
+    def get_input_identity(self) -> dict | None:
+        """Return the recorded source fingerprint, if present and well-formed."""
+        value = self.state.get("input")
+        if not isinstance(value, dict):
+            return None
+        if not all(isinstance(value.get(key), str) for key in ("kind", "name", "sha256")):
+            return None
+        return {
+            "kind": value["kind"],
+            "name": value["name"],
+            "sha256": value["sha256"],
+        }
+
+    def set_input_identity(self, identity: dict):
+        """Persist the source fingerprint that all checkpointed stages belong to."""
+        required = ("kind", "name", "sha256")
+        if not all(isinstance(identity.get(key), str) for key in required):
+            raise ValueError(f"Invalid input identity: {identity}")
+        self.state["input"] = {key: identity[key] for key in required}
+        self.save()
+
     def is_stage_completed(self, stage_name: str) -> bool:
         """Check whether a stage has been previously completed.
 

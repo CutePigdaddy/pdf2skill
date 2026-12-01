@@ -227,6 +227,26 @@ describe('runPipeline (markdown input)', () => {
     expect(await fileExists(jobRoot, 'input.md')).toBe(true);
   });
 
+  it('rejects changed bytes when runPipeline is called directly', async () => {
+    const config = mergeConfig(defaultConfig(), {});
+    const { jobRoot, input } = mdInput();
+    await runPipeline({ jobRoot, config, input, createLlm: () => makeLlm() });
+    const checkpointBefore = await readText(jobRoot, '.checkpoint.json');
+
+    await expect(
+      runPipeline({
+        jobRoot,
+        config,
+        input: {
+          ...input,
+          bytes: new TextEncoder().encode(DOC.replace('Final chapter content.', 'Changed.')),
+        },
+        createLlm: () => makeLlm(),
+      }),
+    ).rejects.toMatchObject({ code: 'JOB_INPUT_MISMATCH' });
+    expect(await readText(jobRoot, '.checkpoint.json')).toBe(checkpointBefore);
+  });
+
   it('restart clears checkpoint and full.md, then re-runs everything', async () => {
     const config = mergeConfig(defaultConfig(), {});
     const { jobRoot, input } = mdInput();

@@ -4,10 +4,24 @@ A fallback Stage 2 run never checkpoints, but Stage 3 may still checkpoint a
 tree built from those fallback chunks. That tree must not outlive Stage 2, and
 a Stage 3 rebuild must drop Stage 4's id-keyed summaries.
 """
+import hashlib
+import io
 from pathlib import Path
+
+import pytest
+from PyPDF2 import PdfWriter
 
 from main import run_pipeline
 from utils.checkpoint import CheckpointManager
+
+
+def make_pdf_bytes(title: str) -> bytes:
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.add_metadata({"/Title": title})
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
 
 
 class FakeChunker:
@@ -60,10 +74,23 @@ class FakeSkillEngine:
         pass
 
 
-def seed_checkpoint(out_dir, completed, data):
+_INFER_INPUT = object()
+
+
+def seed_checkpoint(out_dir, completed, data, input_path=_INFER_INPUT):
+    if input_path is _INFER_INPUT:
+        candidate = out_dir.parent / "book.pdf"
+        input_path = candidate if candidate.exists() else None
     cp = CheckpointManager(out_dir)
     cp.state["completed_stages"] = completed
     cp.state["data"] = data
+    if input_path is not None:
+        content = Path(input_path).read_bytes()
+        cp.state["input"] = {
+            "kind": "pdf",
+            "name": Path(input_path).name,
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }
     cp.save()
 
 
@@ -76,7 +103,183 @@ def prepare(monkeypatch, tmp_path):
     out_dir = tmp_path / "outputs"
     out_dir.mkdir()
     (out_dir / "full.md").write_text("# Book\n", encoding="utf-8")
+    (tmp_path / "book.pdf").write_bytes(make_pdf_bytes("fixture"))
     return out_dir
+
+
+def test_missing_input_does_not_clear_existing_artifacts(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion"],
+        {"pdf_conversion": {"md_file": str(out_dir / "full.md")}},
+    )
+    checkpoint_before = (out_dir / ".checkpoint.json").read_bytes()
+
+    with pytest.raises(ValueError, match="不存在"):
+        run_pipeline(str(tmp_path / "missing.pdf"), str(out_dir), restart=True)
+
+    assert (out_dir / "full.md").exists()
+    assert (out_dir / ".checkpoint.json").read_bytes() == checkpoint_before
+
+
+def test_changed_input_is_rejected_without_modifying_existing_job(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(make_pdf_bytes("original"))
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion"],
+        {"pdf_conversion": {"md_file": str(out_dir / "full.md")}},
+        input_path=pdf_path,
+    )
+    checkpoint_before = (out_dir / ".checkpoint.json").read_bytes()
+    full_md_before = (out_dir / "full.md").read_bytes()
+
+    pdf_path.write_bytes(make_pdf_bytes("changed"))
+
+    with pytest.raises(ValueError, match="不匹配"):
+        run_pipeline(str(pdf_path), str(out_dir))
+
+    assert (out_dir / ".checkpoint.json").read_bytes() == checkpoint_before
+    assert (out_dir / "full.md").read_bytes() == full_md_before
+
+
+def test_legacy_artifacts_without_checkpoint_require_restart(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    pdf_path = tmp_path / "book.pdf"
+
+    with pytest.raises(ValueError, match="缺少输入指纹"):
+        run_pipeline(str(pdf_path), str(out_dir))
+
+    assert (out_dir / "full.md").exists()
+
+
+def test_corrupt_pdf_with_header_is_rejected_before_restart(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    pdf_path = tmp_path / "book.pdf"
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion"],
+        {"pdf_conversion": {"md_file": str(out_dir / "full.md")}},
+        input_path=pdf_path,
+    )
+    checkpoint_before = (out_dir / ".checkpoint.json").read_bytes()
+
+    pdf_path.write_bytes(b"%PDF-1.7\ncorrupt body")
+
+    with pytest.raises(ValueError, match="损坏|无法解析"):
+        run_pipeline(str(pdf_path), str(out_dir), restart=True)
+
+    assert (out_dir / ".checkpoint.json").read_bytes() == checkpoint_before
+    assert (out_dir / "full.md").exists()
+
+
+def test_invalid_utf8_markdown_is_rejected(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    (out_dir / "full.md").unlink()
+    markdown_path = tmp_path / "book.md"
+    markdown_path.write_bytes(b"\xff\xfe\x00invalid")
+
+    with pytest.raises(ValueError, match="UTF-8"):
+        run_pipeline(str(markdown_path), str(out_dir))
+
+    assert not (out_dir / ".checkpoint.json").exists()
+
+
+def test_invalid_pdf_is_rejected_before_restart(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(make_pdf_bytes("valid"))
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion"],
+        {"pdf_conversion": {"md_file": str(out_dir / "full.md")}},
+        input_path=pdf_path,
+    )
+    checkpoint_before = (out_dir / ".checkpoint.json").read_bytes()
+
+    pdf_path.write_bytes(b"not a pdf")
+
+    with pytest.raises(ValueError, match="PDF"):
+        run_pipeline(str(pdf_path), str(out_dir), restart=True)
+
+    assert (out_dir / ".checkpoint.json").read_bytes() == checkpoint_before
+    assert (out_dir / "full.md").exists()
+
+
+def test_markdown_input_is_checkpointed_without_pdf_conversion(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    (out_dir / "full.md").unlink()
+    markdown_path = tmp_path / "book.md"
+    markdown_path.write_text("# Markdown Book\n\n## Chapter\n\nBody\n", encoding="utf-8")
+
+    run_pipeline(str(markdown_path), str(out_dir))
+
+    checkpoint = CheckpointManager(out_dir)
+    assert checkpoint.get_stage_data("pdf_conversion") == {
+        "md_file": str(markdown_path)
+    }
+    assert not (out_dir / "full.md").exists()
+
+
+def test_legacy_checkpoint_without_fingerprint_requires_restart(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(make_pdf_bytes("legacy"))
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion"],
+        {"pdf_conversion": {"md_file": str(out_dir / "full.md")}},
+        input_path=None,
+    )
+    checkpoint_before = (out_dir / ".checkpoint.json").read_bytes()
+
+    with pytest.raises(ValueError, match="缺少输入指纹"):
+        run_pipeline(str(pdf_path), str(out_dir))
+
+    assert (out_dir / ".checkpoint.json").read_bytes() == checkpoint_before
+    assert (out_dir / "full.md").exists()
+
+
+def test_fresh_run_records_input_fingerprint(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    (out_dir / "full.md").unlink()
+    pdf_bytes = make_pdf_bytes("fresh")
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+
+    run_pipeline(str(pdf_path), str(out_dir))
+
+    checkpoint = CheckpointManager(out_dir)
+    assert checkpoint.get_input_identity() == {
+        "kind": "pdf",
+        "name": "book.pdf",
+        "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
+    }
+
+
+def test_restart_with_changed_input_updates_fingerprint(monkeypatch, tmp_path):
+    out_dir = prepare(monkeypatch, tmp_path)
+    pdf_path = tmp_path / "book.pdf"
+    pdf_path.write_bytes(make_pdf_bytes("original"))
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion"],
+        {"pdf_conversion": {"md_file": str(out_dir / "full.md")}},
+        input_path=pdf_path,
+    )
+
+    changed = make_pdf_bytes("changed")
+    pdf_path.write_bytes(changed)
+    run_pipeline(str(pdf_path), str(out_dir), restart=True)
+
+    checkpoint = CheckpointManager(out_dir)
+    assert checkpoint.get_input_identity() == {
+        "kind": "pdf",
+        "name": "book.pdf",
+        "sha256": hashlib.sha256(changed).hexdigest(),
+    }
 
 
 def test_stage2_fallback_tree_checkpoint_is_reset_on_next_run(monkeypatch, tmp_path):

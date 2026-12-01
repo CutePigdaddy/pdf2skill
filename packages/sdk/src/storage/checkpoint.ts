@@ -1,4 +1,4 @@
-import type { ResettableStage } from '../types';
+import type { InputIdentity, ResettableStage } from '../types';
 import { fileExists, readText, writeTextAtomic } from './opfs';
 
 export const CHECKPOINT_VERSION = 1;
@@ -7,6 +7,7 @@ export interface CheckpointState {
   version: number;
   completed_stages: string[];
   data: Record<string, unknown>;
+  input?: InputIdentity;
 }
 
 /**
@@ -66,6 +67,35 @@ export class CheckpointManager {
     if (stageData) {
       this.state.data[stageName] = stageData;
     }
+    await this.save();
+  }
+
+  hasProgress(): boolean {
+    return (
+      this.state.completed_stages.length > 0 ||
+      Object.keys(this.state.data).length > 0
+    );
+  }
+
+  getInputIdentity(): InputIdentity | undefined {
+    const value = this.state.input as Partial<InputIdentity> | undefined;
+    if (
+      !value ||
+      (value.kind !== 'pdf' && value.kind !== 'markdown') ||
+      typeof value.name !== 'string' ||
+      typeof value.sha256 !== 'string'
+    ) {
+      return undefined;
+    }
+    return { kind: value.kind, name: value.name, sha256: value.sha256 };
+  }
+
+  async setInputIdentity(identity: InputIdentity): Promise<void> {
+    this.state.input = {
+      kind: identity.kind,
+      name: identity.name,
+      sha256: identity.sha256,
+    };
     await this.save();
   }
 

@@ -87,6 +87,14 @@ export interface Pdf2SkillConfig {
 
 // ── Run input / options / result ────────────────────────────────────
 
+export type InputKind = 'pdf' | 'markdown';
+
+export interface InputIdentity {
+  kind: InputKind;
+  name: string;
+  sha256: string;
+}
+
 export type RunInput =
   | { kind: 'pdf'; file: File | Blob; name: string }
   | { kind: 'markdown'; file: File | Blob; name: string };

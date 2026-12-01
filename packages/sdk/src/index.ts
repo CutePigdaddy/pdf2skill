@@ -21,6 +21,8 @@ export type {
   Pdf2SkillEvents,
   StageName,
   ResettableStage,
+  InputKind,
+  InputIdentity,
 } from './types';
 export { defaultConfig, mergeConfig, loadStoredConfig, saveStoredConfig, validateConfig } from './config';
 export type { ConfigIssue } from './config';

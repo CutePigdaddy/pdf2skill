@@ -9,7 +9,7 @@
 - **树状合并**：递归剥离大块内容，Levenshtein 模糊匹配定位子标题，直至每块在 token 阈值内
 - **技能生成**：为每个 chunk 提取关键词标签，生成 SKILL.md 主索引和独立参考文件
 - **OpenAI 兼容**：所有 LLM 请求走 OpenAI Chat Completions 格式，支持任意兼容供应商
-- **断点续传**：Stage 2/3 独立 checkpoint；Peeling 按 chunk 缓存已完成子树，`--from-stage` 选择性重跑、`--restart` 全部重来
+- **断点续传**：Stage 2/3 独立 checkpoint；输入按类型、文件名和 SHA-256 绑定，换内容会拒绝复用旧任务；Peeling 按 chunk 缓存已完成子树，`--from-stage` 选择性重跑、`--restart` 全部重来
 - **纯前端模式**：TypeScript SDK（`@pdf2skill/sdk`）在浏览器内完成全部流水线（OPFS 存储、断点续传、zip 导出），后端只做 LLM / MinerU 代理
 - **Web 界面**：Vite + TS 演示界面，配置/运行/输出一站式操作；`python frontend/server.py` 单入口托管构建后的界面与代理 API
 
@@ -148,6 +148,8 @@ python main.py "path/to/book.pdf" --restart
 - `llm_chunking`：保留 Stage 1，重跑分块；内容未变化的 chunk 会复用 `peeling_cache/`，不会重做 Peeling
 - `tree_merging`：保留分块，只补齐尚未完成的 Peeling 子树
 - `pdf_conversion` / `--restart`：同时清空 `peeling_cache/`，避免旧 markdown 的剥离结果混入
+- 所有续跑都会校验输入类型、文件名和 SHA-256；输入变化时必须显式 `--restart`
+- 旧版本任务若没有输入指纹，也会要求先 `--restart`，避免把未知输入接到旧产物上
 
 Stage 2 本身是一次 LLM 规划调用（失败重试一次），没有可切的中间进度；Stage 3 的 Peeling 才按子树缓存。
 
@@ -325,6 +327,12 @@ Stage 4 有独立的 `generated_skills/.checkpoint.json`：书级概览、每个
 
 浏览器端的 `resume()` 语义相同：任务存在 OPFS `jobs/<jobId>/` 中；如果 Stage 1 未完成或 `full.md` / `input.md` 已丢失，`resume()` 会拒绝执行，需要重新上传原文件；Markdown 存在时可直接从 Stage 2 之后继续。CLI 任务可先通过「从磁盘导入任务」复制到浏览器再续跑。
 
+CLI 与 SDK 都会把输入的 `kind`、文件名和内容 SHA-256 写入 checkpoint。向已有输出目录/任务再次运行时：
+- 指纹一致才允许复用已有阶段；
+- 内容或输入名称变化会分别返回输入错误 / `JOB_INPUT_MISMATCH`，不会改动已有产物；
+- `--restart` / `run(..., { restart: true })` 才会清空并绑定新输入；
+- 缺少指纹的旧任务或旧产物必须显式 restart 后才能继续。
+
 ## 纯前端模式（SDK + 演示界面）
 
 除 Python CLI 外，项目提供 TypeScript SDK：流水线四阶段（分块 / 树剥离 / 技能生成）、PDF 校验、checkpoint 断点续传、文件存储（OPFS）、zip 导出**全部在浏览器内完成**。后端瘦身为纯代理，只做两件事：
@@ -391,12 +399,12 @@ const imported = await pdf2skill.importJob(
 console.log(imported.completedStages); // ['pdf_conversion', 'llm_chunking', ...]
 ```
 
-代理服务的 `.env` 中需要有 `MY_PROVIDER_API_KEY`；浏览器只会把 Provider 名称发给代理。SDK 通过 `backendBaseUrl` 指向的代理调用 `/api/llm/chat` 与 `/api/mineru/*`，同源部署时留空即可；跨域部署时需同时配置代理的 CORS 与 Host 白名单。中断后重新运行同一文件自动从 checkpoint 续跑；`abort()`、`resume()`、`importJob()`、`deleteJob()` 语义与 CLI 一致。`resume()` 只依赖 OPFS 中的 Stage 1 markdown，因此 `listJobs()` 用 `resumable` 标记哪些任务可以不再上传原文件直接继续。
+代理服务的 `.env` 中需要有 `MY_PROVIDER_API_KEY`；浏览器只会把 Provider 名称发给代理。SDK 通过 `backendBaseUrl` 指向的代理调用 `/api/llm/chat` 与 `/api/mineru/*`，同源部署时留空即可；跨域部署时需同时配置代理的 CORS 与 Host 白名单。中断后重新运行同一文件（类型、文件名和内容均未变化）会自动从 checkpoint 续跑；内容变化需显式 `restart: true`，否则抛出 `JOB_INPUT_MISMATCH`。`abort()`、`resume()`、`importJob()`、`deleteJob()` 语义与 CLI 一致。`resume()` 只依赖 OPFS 中的 Stage 1 markdown，因此 `listJobs()` 用 `resumable` 标记哪些任务可以不再上传原文件直接继续。
 
 ### SDK 测试
 
 ```bash
-npm test   # vitest，167 个用例（分块 / 剥离与缓存 / 技能生成 / 流水线 / 任务导入 / 双 zip 导出 / 门面 / 命名校验 / 与 Python 录制回放逐字节对齐）
+npm test   # vitest（分块 / 剥离与缓存 / 技能生成 / 流水线 / 输入指纹 / 任务导入 / 双 zip 导出 / 门面 / 命名校验 / 与 Python 录制回放逐字节对齐）
 ```
 
 ## 配置
@@ -582,7 +590,7 @@ tests/                   # pytest 测试（testpaths 已限定在此目录）
 # Python 单元测试（核心逻辑 + 代理安全 + 任务桥接 + 配置持久化 + 回归）
 python -m pytest tests -q
 
-# SDK 单元测试（167 个用例，vitest）
+# SDK 单元测试（vitest）
 npm test
 
 # 手工脚本（非 pytest 用例，需配置 .env，会调用真实 API）

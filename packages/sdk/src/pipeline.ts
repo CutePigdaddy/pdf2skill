@@ -1,4 +1,4 @@
-import type { Pdf2SkillConfig, ResettableStage } from './types';
+import type { InputIdentity, Pdf2SkillConfig, ResettableStage } from './types';
 import type { Emitter } from './events';
 import { Pdf2SkillError } from './errors';
 import type { LlmTransport } from './stages/llmTransport';
@@ -10,6 +10,7 @@ import { SkillEngine } from './stages/skillEngine';
 import { RemoteMinerUClient, LocalMinerUClient } from './mineru/clients';
 import { CheckpointManager } from './storage/checkpoint';
 import { validatePdfFull, sanitizeFilename } from './pdf/validator';
+import { assertInputIdentity, inspectInput, sameInputIdentity } from './input/identity';
 import { dirExists, ensureDir, fileExists, getDir, listDir, readText, removeEntry, writeBytes, writeText } from './storage/opfs';
 
 export interface PipelineInput {
@@ -17,6 +18,8 @@ export interface PipelineInput {
   /** Raw input bytes. Required unless Stage 1 is already checkpointed. */
   bytes?: Uint8Array;
   filename: string;
+  /** Pre-validated identity from the facade (avoids rehashing/revalidating). */
+  identity?: InputIdentity;
 }
 
 export interface RunPipelineOptions {
@@ -102,6 +105,21 @@ async function clearPeelCache(
   }
 }
 
+async function hasPipelineArtifacts(jobRoot: FileSystemDirectoryHandle): Promise<boolean> {
+  for (const name of ['.checkpoint.json', 'full.md', 'input.md']) {
+    if (await fileExists(jobRoot, name)) return true;
+  }
+  for (const name of [
+    'full_chunks_original',
+    'full_chunks',
+    'generated_skills',
+    'peeling_cache',
+  ]) {
+    if (await dirExists(jobRoot, name)) return true;
+  }
+  return false;
+}
+
 /**
  * Port of main.py::run_pipeline — the 4-stage orchestration with checkpoint
  * resume semantics:
@@ -122,11 +140,35 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
     extra?: { percent?: number; detail?: string; resumed?: boolean },
   ) => emitter?.emit('stage', { stage: s, status, ...extra });
 
+  // Long stages report progress via stage events; mirror it into the visible
+  // log at 10% milestones so the log box doesn't look idle between stages.
+  const progressMarks = new Map<string, number>();
+  const logProgress = (label: string, idx: number, total: number, detail = '') => {
+    if (total <= 0) return;
+    const pct = Math.min(100, Math.floor((idx / total) * 100));
+    const bucket = Math.floor(pct / 10) * 10;
+    if (idx !== total && progressMarks.get(label) === bucket) return;
+    progressMarks.set(label, bucket);
+    log('info', `${label} ${idx}/${total}${detail ? ` · ${detail}` : ''}`);
+  };
+
   const createLlm =
     opts.createLlm ?? ((s: LlmStage) => new LlmClient(s, config, opts.signal));
 
   const checkpoint = new CheckpointManager(jobRoot);
   await checkpoint.load();
+
+  const incomingIdentity =
+    input.identity ??
+    (input.bytes !== undefined
+      ? await inspectInput(input.kind, input.filename, input.bytes)
+      : undefined);
+  if (incomingIdentity) {
+    assertInputIdentity(checkpoint.getInputIdentity(), incomingIdentity, {
+      restart: !!opts.restart,
+      hasExistingWork: checkpoint.hasProgress() || (await hasPipelineArtifacts(jobRoot)),
+    });
+  }
 
   if (opts.restart) {
     await checkpoint.clearAll();
@@ -144,6 +186,10 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
       await clearPeelCache(jobRoot, `--from-stage ${opts.fromStage}`, log);
     }
     log('info', `--from-stage ${opts.fromStage}: checkpoint reset from '${opts.fromStage}' onwards`);
+  }
+
+  if (incomingIdentity && !sameInputIdentity(checkpoint.getInputIdentity(), incomingIdentity)) {
+    await checkpoint.setInputIdentity(incomingIdentity);
   }
 
   // A fallback Stage 2 run never checkpoints, but Stage 3 may still have
@@ -165,13 +211,13 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
   if (!checkpoint.isStageCompleted('pdf_conversion')) {
     stage('mineru', 'active');
     if (input.kind === 'markdown') {
-      if (input.bytes) {
+      if (input.bytes !== undefined) {
         await writeBytes(jobRoot, 'input.md', input.bytes);
       }
       await checkpoint.markStageCompleted('pdf_conversion', { md_file: 'input.md' });
       mdFile = 'input.md';
     } else {
-      if (!input.bytes) {
+      if (input.bytes === undefined) {
         throw new Pdf2SkillError(
           'PDF_INVALID_NAME',
           '缺少输入文件且 Stage 1 未完成',
@@ -179,7 +225,9 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
           'mineru',
         );
       }
-      const validation = await validatePdfFull(input.bytes, input.filename);
+      const validation = incomingIdentity
+        ? null
+        : await validatePdfFull(input.bytes, input.filename);
       if (validation) {
         throw new Pdf2SkillError(
           validation.code,
@@ -199,6 +247,7 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
               percent: p.pct,
               detail: `${p.phase} ${p.extracted}/${p.total}页`,
             });
+            logProgress('MinerU', p.extracted, p.total, p.phase);
           },
         };
         const client =
@@ -227,6 +276,7 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
     const chunker = new LlmChunker(createLlm('chunking'));
     const splitData = await chunker.split(content);
     baseChunks = chunker.extractChunks(splitData);
+    log('info', `Chunking complete: ${baseChunks.length} base chunks`);
     if (splitData.fallback) {
       log('warn', 'Stage 2 used fallback (LLM failed). Checkpoint NOT saved — will retry on next run.');
     } else {
@@ -248,11 +298,13 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
       chunkMinThreshold: config.pdf.chunk_min_threshold,
     },
     cacheDir: await ensureDir(jobRoot, PEEL_CACHE_DIR),
-    onProgress: (idx, total, chunkId, cached) =>
+    onProgress: (idx, total, chunkId, cached) => {
       stage('peeling', 'active', {
         percent: Math.trunc((idx / total) * 100),
         detail: `${chunkId} (${idx}/${total})${cached ? ' · 缓存' : ''}`,
-      }),
+      });
+      logProgress('Peeling', idx, total, `${chunkId}${cached ? ' · 缓存' : ''}`);
+    },
     log: (m, level = 'info') => log(level, m, 'detail'),
   });
   await merger.saveOriginalChunks(await ensureDir(jobRoot, 'full_chunks_original'), baseChunks);
@@ -298,11 +350,13 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
   const engine = new SkillEngine(skillDir, createLlm('skill_engine'), {
     jobRoot,
     skillName: opts.outputName,
-    onProgress: (idx, total, title) =>
+    onProgress: (idx, total, title) => {
       stage('skill', 'active', {
         percent: Math.trunc((idx / total) * 100),
         detail: `${title.slice(0, 20)} (${idx}/${total})`,
-      }),
+      });
+      logProgress('Skill generation', idx, total, title.slice(0, 20));
+    },
     log: (m, level = 'info') => log(level, m, 'detail'),
   });
   await engine.generate(masterRoot, bookTitle);
@@ -315,6 +369,7 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
   }
   const nameMatch = /^name:\s*(.+)$/m.exec(skillMd);
   stage('skill', 'done', { percent: 100 });
+  log('info', `Skill generation complete: ${referenceCount} reference files`);
   log('info', 'Pipeline finished');
 
   return {

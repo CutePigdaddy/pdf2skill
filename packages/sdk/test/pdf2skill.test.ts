@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, it, expect } from 'vitest';
 import { Pdf2Skill } from '../src/pdf2skill';
 import { Pdf2SkillError } from '../src/errors';
@@ -147,6 +148,92 @@ describe('Pdf2Skill facade', () => {
     await sdk.deleteJob('facade_book');
     expect((await sdk.listJobs()).map((j) => j.jobId)).toEqual(['other_book']);
     await expect(sdk.listOutputTree('facade_book')).rejects.toMatchObject({ code: 'JOB_NOT_FOUND' });
+  });
+
+  it('rejects different content in an existing job before changing its files', async () => {
+    const { root, sdk } = makeSdk();
+    await sdk.run({ kind: 'markdown', file: file(), name: 'facade book.md' });
+    const jobRoot = await ensureDir(await ensureDir(root, 'jobs'), 'facade_book');
+    const inputBefore = await readText(jobRoot, 'input.md');
+    const checkpointBefore = await readText(jobRoot, '.checkpoint.json');
+
+    const changed = DOC.replace('Final chapter content.', 'Replacement content.');
+    const sdk2 = new Pdf2Skill({ storageRoot: root, createLlm: () => makeLlm() });
+    await expect(
+      sdk2.run({
+        kind: 'markdown',
+        file: new File([changed], 'facade book.md', { type: 'text/markdown' }),
+        name: 'facade book.md',
+      }),
+    ).rejects.toMatchObject({ code: 'JOB_INPUT_MISMATCH' });
+
+    expect(await readText(jobRoot, 'input.md')).toBe(inputBefore);
+    expect(await readText(jobRoot, '.checkpoint.json')).toBe(checkpointBefore);
+    expect(sdk2.runningJob).toBeNull();
+  });
+
+  it('validates input before restart can clear an existing job', async () => {
+    const { root, sdk } = makeSdk();
+    await sdk.run({ kind: 'markdown', file: file(), name: 'facade book.md' });
+    const jobRoot = await ensureDir(await ensureDir(root, 'jobs'), 'facade_book');
+    const inputBefore = await readText(jobRoot, 'input.md');
+    const checkpointBefore = await readText(jobRoot, '.checkpoint.json');
+
+    const sdk2 = new Pdf2Skill({ storageRoot: root, createLlm: () => makeLlm() });
+    await expect(
+      sdk2.run(
+        {
+          kind: 'pdf',
+          file: new File(['not a pdf'], 'facade book.pdf', { type: 'application/pdf' }),
+          name: 'facade book.pdf',
+        },
+        { restart: true },
+      ),
+    ).rejects.toMatchObject({ code: 'FORMAT_INVALID' });
+
+    expect(await readText(jobRoot, 'input.md')).toBe(inputBefore);
+    expect(await readText(jobRoot, '.checkpoint.json')).toBe(checkpointBefore);
+    expect(sdk2.runningJob).toBeNull();
+  });
+
+  it('restart adopts the new input fingerprint', async () => {
+    const { root, sdk } = makeSdk();
+    await sdk.run({ kind: 'markdown', file: file(), name: 'facade book.md' });
+    const changed = DOC.replace('Final chapter content.', 'Adopted replacement content.');
+
+    await sdk.run(
+      {
+        kind: 'markdown',
+        file: new File([changed], 'facade book.md', { type: 'text/markdown' }),
+        name: 'facade book.md',
+      },
+      { restart: true },
+    );
+
+    const jobRoot = await ensureDir(await ensureDir(root, 'jobs'), 'facade_book');
+    const checkpoint = new CheckpointManager(jobRoot);
+    await checkpoint.load();
+    expect(checkpoint.state.input).toEqual({
+      kind: 'markdown',
+      name: 'facade book.md',
+      sha256: createHash('sha256').update(changed).digest('hex'),
+    });
+    expect(await readText(jobRoot, 'input.md')).toBe(changed);
+  });
+
+  it('rejects a legacy checkpoint that has progress but no fingerprint', async () => {
+    const { root, sdk } = makeSdk();
+    await sdk.run({ kind: 'markdown', file: file(), name: 'facade book.md' });
+    const jobRoot = await ensureDir(await ensureDir(root, 'jobs'), 'facade_book');
+    const checkpoint = new CheckpointManager(jobRoot);
+    await checkpoint.load();
+    delete checkpoint.state.input;
+    await checkpoint.save();
+
+    const sdk2 = new Pdf2Skill({ storageRoot: root, createLlm: () => makeLlm() });
+    await expect(
+      sdk2.run({ kind: 'markdown', file: file(), name: 'facade book.md' }),
+    ).rejects.toMatchObject({ code: 'JOB_INPUT_UNVERIFIED' });
   });
 
   it('exportZip keeps the markdown input and omits job meta', async () => {

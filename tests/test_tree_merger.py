@@ -65,7 +65,6 @@ class TestEstimateTokens:
 
 class TestFindAnchorPosition:
     def setup_method(self):
-        import inspect
 
         self.merger = TreeMerger()
 
@@ -259,7 +258,7 @@ class TestSuggestedTitleAlignment:
 
         content = "a" * 1500 + "SECB_ANCHOR" + "b" * 1500 + "SECC_ANCHOR" + "c" * 1500
         node = ChunkNode(id="chunk_0001", title="Big Chapter", parent_path=[], content=content)
-        leaves = merger.recursive_peel(node)
+        merger.recursive_peel(node)
 
         assert node.children is not None
         assert len(node.children) == 3

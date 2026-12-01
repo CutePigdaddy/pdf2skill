@@ -15,13 +15,14 @@ Usage:
 
 import sys
 import time
-import json
 import shutil
 import tempfile
 import zipfile
 import io
 from datetime import datetime
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 # Fix Windows console encoding
 if sys.platform == "win32":
@@ -31,7 +32,6 @@ if sys.platform == "win32":
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from dotenv import load_dotenv
 load_dotenv(PROJECT_ROOT / ".env")
 
 # -- Configuration -----------------------------------------------------------
@@ -290,7 +290,7 @@ def main():
         print(f"   Lines:         {len(md_lines):,}")
 
         # Headers
-        headers_found = [l for l in md_lines if l.startswith("#")]
+        headers_found = [line for line in md_lines if line.startswith("#")]
         print(f"   Headers:       {len(headers_found)}")
         for h in headers_found[:15]:
             print(f"     {h}")
@@ -298,15 +298,15 @@ def main():
             print(f"     ... and {len(headers_found) - 15} more")
 
         # Check for images
-        img_refs = [l for l in md_lines if "![" in l]
+        img_refs = [line for line in md_lines if "![" in line]
         print(f"   Image refs:    {len(img_refs)}")
 
         # Check for tables
-        table_lines = [l for l in md_lines if "|" in l and "---" not in l]
+        table_lines = [line for line in md_lines if "|" in line and "---" not in line]
         print(f"   Table lines:   {len(table_lines)}")
 
         # Preview first 30 lines
-        print(f"\n   --- Markdown preview (first 30 lines) ---")
+        print("\n   --- Markdown preview (first 30 lines) ---")
         for line in md_lines[:30]:
             print(f"   {line}")
         if len(md_lines) > 30:
@@ -319,7 +319,7 @@ def main():
             print(f"\n   Copied to: {full_md}")
 
         # List all extracted files
-        print(f"\n   All extracted files:")
+        print("\n   All extracted files:")
         for f in sorted(output_dir.rglob("*")):
             if f.is_file() and f.name != "full.md":
                 rel = f.relative_to(output_dir)

@@ -53,7 +53,7 @@ def setup_environment():
         api_key = prompt_user("Enter your MINERU_API_KEY")
         os.environ["MINERU_API_KEY"] = api_key
     else:
-        print(f"✅ MINERU_API_KEY is detected from environment/.env.")
+        print("✅ MINERU_API_KEY is detected from environment/.env.")
 
     # Select LLM Provider for each stage
     print("\n[2] LLM Provider Configuration")
@@ -110,7 +110,7 @@ def setup_environment():
     os.environ["PEELING_MODEL"] = peel_model
     os.environ["SKILL_ENGINE_MODEL"] = skill_model
         
-    print(f"\n[4] API Key Verification")
+    print("\n[4] API Key Verification")
     needed_providers = set([chunk_provider, peel_provider, skill_provider])
     for p in needed_providers:
         api_key_env = config.get(f"llm.providers.{p}.api_key_env", f"{p.upper()}_API_KEY")
@@ -178,16 +178,9 @@ if __name__ == "__main__":
         target_file, out_dir, mode = setup_environment()
         
         from main import run_pipeline
-        from utils.checkpoint import CheckpointManager
         
         print("\n🚀 Starting Pipeline...\n")
         
-        if mode == "markdown":
-            out_path = Path(out_dir)
-            out_path.mkdir(parents=True, exist_ok=True)
-            checkpoint = CheckpointManager(out_path)
-            checkpoint.mark_stage_completed("pdf_conversion", {"md_file": target_file})
-            
         run_pipeline(target_file, out_dir)
     except KeyboardInterrupt:
         print("\n\nProcess interrupted by user.")
