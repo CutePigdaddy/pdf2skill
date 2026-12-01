@@ -84,7 +84,7 @@ export class LocalMinerUClient {
     const zipBytes = new Uint8Array(await resp.arrayBuffer());
     // The proxy reports local-MinerU errors with HTTP 200 + JSON body; parse
     // it out before the bytes are mistaken for the result ZIP.
-    const jsonErr = await parseJsonErrorBody(zipBytes);
+    const jsonErr = parseJsonErrorBody(zipBytes);
     if (jsonErr) {
       throw new Pdf2SkillError(jsonErr.code, jsonErr.message, jsonErr.advice ?? '', 'mineru');
     }

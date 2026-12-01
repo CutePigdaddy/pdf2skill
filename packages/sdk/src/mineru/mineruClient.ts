@@ -220,7 +220,7 @@ export class RemoteMinerUClient {
     const zipBytes = new Uint8Array(await resp.arrayBuffer());
     // The proxy sometimes reports errors with HTTP 200; catch that here so
     // the JSON body is not handed to JSZip as if it were the result ZIP.
-    const jsonErr = await parseJsonErrorBody(zipBytes);
+    const jsonErr = parseJsonErrorBody(zipBytes);
     if (jsonErr) {
       throw new Pdf2SkillError(jsonErr.code, jsonErr.message, jsonErr.advice ?? '', 'mineru');
     }

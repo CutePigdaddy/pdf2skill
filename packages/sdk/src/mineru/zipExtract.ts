@@ -1,15 +1,17 @@
 import JSZip from 'jszip';
 import { Pdf2SkillError } from '../errors';
+import { ensureDir, writeBytes } from '../storage/opfs';
 
 /** Parse a JSON error envelope that arrived with HTTP 200 (proxy bug or
  * misrouted response) before the bytes are mistaken for a ZIP. */
-export async function parseJsonErrorBody(bytes: Uint8Array): Promise<
-  { code: string; message: string; advice?: string } | null
-> {
+export function parseJsonErrorBody(
+  bytes: Uint8Array,
+): { code: string; message: string; advice?: string } | null {
   const head = new TextDecoder().decode(bytes.slice(0, 512)).trim();
+  // ZIP files start with 'PK', so a '{' prefix can never be a valid result ZIP.
   if (!head.startsWith('{')) return null;
   try {
-    const parsed = JSON.parse(head.endsWith('}') ? head : new TextDecoder().decode(bytes)) as {
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
       ok?: boolean;
       error?: { code: string; message: string; advice?: string };
       detail?: { ok?: boolean; error?: { code: string; message: string; advice?: string } };
@@ -17,11 +19,10 @@ export async function parseJsonErrorBody(bytes: Uint8Array): Promise<
     const envelope = (parsed.detail ?? parsed) as typeof parsed;
     if (envelope.ok === false && envelope.error) return envelope.error;
   } catch {
-    // Not JSON (or truncated) — fall through and treat as binary.
+    // Not JSON — treat as binary.
   }
   return null;
 }
-import { ensureDir, writeBytes } from '../storage/opfs';
 
 export interface ExtractResult {
   /** Markdown text of the selected md file. */
