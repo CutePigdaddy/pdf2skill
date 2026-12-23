@@ -2,6 +2,7 @@ import { Pdf2Skill } from '@pdf2skill/sdk';
 import type { JobMeta, OutputTreeNode } from '@pdf2skill/sdk';
 import { $, escapeHtml, errInfoOf, showToast } from '../ui/dom';
 import { syncSelect } from '../ui/dropdown';
+import { fmtBytes, triggerBlobDownload } from '../ui/format';
 
 export interface OutputsTabOptions {
   /** Switch to the Run tab with this job selected for resume. */
@@ -14,6 +15,10 @@ let blobUrl: string | null = null;
 let outputsOptions: OutputsTabOptions = {};
 let resumableJobIds = new Set<string>();
 let skillReadyJobIds = new Set<string>();
+let mergedPdfJobIds = new Set<string>();
+let mergedPdfErrors = new Map<string, string>();
+let selectedTreePath = '';
+let lastViewerText = '';
 let exporting = false;
 
 function updateJobActions(): void {
@@ -25,14 +30,20 @@ function updateJobActions(): void {
   set('btn-resume-job', !hasJob || !resumableJobIds.has(currentJobId));
   set('btn-download-zip', !hasJob || exporting);
   set('btn-download-skill-zip', !hasJob || exporting || !skillReadyJobIds.has(currentJobId));
+  const hasMerged = hasJob && mergedPdfJobIds.has(currentJobId);
+  set('btn-download-merged-pdf', !hasMerged || exporting);
+  const mergedBtn = document.getElementById('btn-download-merged-pdf');
+  if (mergedBtn) {
+    const mergedErr = hasJob ? mergedPdfErrors.get(currentJobId) : undefined;
+    mergedBtn.title = !hasJob
+      ? '请先选择任务'
+      : hasMerged
+        ? '下载该多 PDF 任务生成的 merged.pdf'
+        : mergedErr
+          ? `合并 PDF 生成失败：${mergedErr}`
+          : '该任务没有 merged.pdf（单文件任务或合并失败）';
+  }
   set('btn-delete-job', !hasJob || exporting);
-}
-
-function fmtBytes(n: number): string {
-  if (n < 1024) return n + 'B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + 'KB';
-  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + 'MB';
-  return (n / 1024 / 1024 / 1024).toFixed(1) + 'GB';
 }
 
 // ── Storage usage ─────────────────────────────────────────────────
@@ -57,6 +68,12 @@ async function refreshJobList(): Promise<void> {
   skillReadyJobIds = new Set(
     jobs.filter((j) => j.completedStages.includes('skill_generation')).map((j) => j.jobId),
   );
+  mergedPdfJobIds = new Set(jobs.filter((j) => j.hasMergedPdf).map((j) => j.jobId));
+  mergedPdfErrors = new Map();
+  for (const j of jobs) {
+    const err = (j as { mergedPdfError?: string }).mergedPdfError;
+    if (err) mergedPdfErrors.set(j.jobId, err);
+  }
   const prev = currentJobId;
   sel.innerHTML = '<option value="">选择任务…</option>' + jobs
     .map((j: JobMeta) => {
@@ -81,7 +98,10 @@ function renderTree(node: OutputTreeNode, parentEl: HTMLElement, pathPrefix: str
 
     const item = document.createElement('div');
     item.className = 'tree-item';
+    item.tabIndex = 0;
+    item.setAttribute('role', 'treeitem');
     if (child.type === 'dir') {
+      item.setAttribute('aria-expanded', 'false');
       const countLabel = child.count != null ? `<span class="tree-size">${child.count} 项</span>` : '';
       item.innerHTML = `<span class="tree-icon"><i class="ph ph-folder"></i></span><span class="tree-name">${escapeHtml(child.name)}</span>${countLabel}`;
       div.appendChild(item);
@@ -91,15 +111,37 @@ function renderTree(node: OutputTreeNode, parentEl: HTMLElement, pathPrefix: str
       childrenDiv.style.display = 'none';
       div.appendChild(childrenDiv);
 
-      item.addEventListener('click', () => {
+      const toggleDir = () => {
         const open = childrenDiv.style.display !== 'none';
         childrenDiv.style.display = open ? 'none' : 'block';
+        item.setAttribute('aria-expanded', String(!open));
         item.querySelector('.tree-icon i')!.className = open ? 'ph ph-folder' : 'ph ph-folder-open';
         if (!open && !childrenDiv.hasChildNodes()) renderTree(child, childrenDiv, childPath);
+      };
+      item.addEventListener('click', toggleDir);
+      item.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleDir();
+        }
       });
     } else {
+      item.dataset.path = childPath;
+      if (childPath === selectedTreePath) item.classList.add('is-selected');
       item.innerHTML = `<span class="tree-icon"><i class="ph ph-file-text"></i></span><span class="tree-name">${escapeHtml(child.name)}</span><span class="tree-size">${child.size ? fmtBytes(child.size) : ''}</span>`;
-      item.addEventListener('click', () => void previewFile(childPath));
+      const openFile = () => {
+        selectedTreePath = childPath;
+        document.querySelectorAll('.tree-item.is-selected').forEach((el) => el.classList.remove('is-selected'));
+        item.classList.add('is-selected');
+        void previewFile(childPath, child.size);
+      };
+      item.addEventListener('click', openFile);
+      item.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openFile();
+        }
+      });
       div.appendChild(item);
     }
     parentEl.appendChild(div);
@@ -116,9 +158,12 @@ const EMPTY_STATE = `
 async function loadTree(): Promise<void> {
   const treeEl = $('output-tree');
   const viewer = $('file-viewer');
+  const viewerBody = $('viewer-body');
+  selectedTreePath = '';
+  lastViewerText = '';
   treeEl.innerHTML = '';
   viewer.style.display = 'none';
-  viewer.textContent = '';
+  viewerBody.textContent = '';
   if (blobUrl) {
     URL.revokeObjectURL(blobUrl);
     blobUrl = null;
@@ -147,42 +192,51 @@ async function loadTree(): Promise<void> {
 
 // ── File preview ──────────────────────────────────────────────────
 
-async function previewFile(path: string): Promise<void> {
+async function previewFile(path: string, size?: number): Promise<void> {
   const viewer = $('file-viewer');
+  const viewerPath = $('viewer-path');
+  const viewerMeta = $('viewer-meta');
+  const viewerBody = $('viewer-body');
+  const copyBtn = $('btn-viewer-copy') as HTMLButtonElement;
   const jobId = currentJobId;
   if (!jobId) return;
   try {
     const file = await pdf2skill.readOutputFile(jobId, path);
     if (jobId !== currentJobId) return;
     viewer.style.display = 'block';
+    viewerPath.textContent = path;
+    viewerMeta.textContent = size != null ? fmtBytes(size) : '';
     if (blobUrl) {
       URL.revokeObjectURL(blobUrl);
       blobUrl = null;
     }
     if (file.type === 'text') {
-      viewer.textContent = file.content;
+      lastViewerText = file.content;
+      copyBtn.style.display = '';
+      viewerBody.textContent = file.content;
     } else if (file.type === 'image') {
+      lastViewerText = '';
+      copyBtn.style.display = 'none';
       blobUrl = URL.createObjectURL(file.blob);
-      viewer.innerHTML = `<img src="${blobUrl}" style="max-width:100%" alt="${escapeHtml(path)}">`;
+      viewerBody.innerHTML = `<img src="${blobUrl}" class="viewer-image" alt="${escapeHtml(path)}">`;
     } else {
-      viewer.textContent = `(Binary file, ${file.size} bytes)`;
+      lastViewerText = '';
+      copyBtn.style.display = 'none';
+      viewerBody.textContent = `(二进制文件，${fmtBytes(file.size)})`;
+      viewerMeta.textContent = fmtBytes(file.size);
     }
   } catch (e) {
     const info = errInfoOf(e);
+    lastViewerText = '';
+    copyBtn.style.display = 'none';
     viewer.style.display = 'block';
-    viewer.textContent = 'Error: ' + info.message;
+    viewerPath.textContent = path;
+    viewerMeta.textContent = '读取失败';
+    viewerBody.textContent = 'Error: ' + info.message;
   }
 }
 
 // ── Zip download / delete ─────────────────────────────────────────
-
-function triggerDownload(blob: Blob, filename: string): void {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 30_000);
-}
 
 async function downloadZip(): Promise<void> {
   if (!currentJobId || exporting) return;
@@ -190,7 +244,7 @@ async function downloadZip(): Promise<void> {
   updateJobActions();
   try {
     const blob = await pdf2skill.exportZip(currentJobId);
-    triggerDownload(blob, `${currentJobId}.zip`);
+    triggerBlobDownload(blob, `${currentJobId}.zip`);
     showToast('整包 zip 已生成，正在下载');
   } catch (e) {
     const info = errInfoOf(e);
@@ -207,8 +261,25 @@ async function downloadSkillZip(): Promise<void> {
   updateJobActions();
   try {
     const { blob, skillName } = await pdf2skill.exportSkillZip(currentJobId);
-    triggerDownload(blob, `${skillName}.zip`);
+    triggerBlobDownload(blob, `${skillName}.zip`);
     showToast(`Skill zip 已生成：${skillName}.zip`);
+  } catch (e) {
+    const info = errInfoOf(e);
+    showToast('下载失败: ' + info.message + (info.advice ? '：' + info.advice : ''), 'error');
+  } finally {
+    exporting = false;
+    updateJobActions();
+  }
+}
+
+async function downloadMergedPdf(): Promise<void> {
+  if (!currentJobId || exporting) return;
+  exporting = true;
+  updateJobActions();
+  try {
+    const { blob, filename } = await pdf2skill.exportMergedPdf(currentJobId);
+    triggerBlobDownload(blob, filename);
+    showToast(`已开始下载合并 PDF：${filename}`);
   } catch (e) {
     const info = errInfoOf(e);
     showToast('下载失败: ' + info.message + (info.advice ? '：' + info.advice : ''), 'error');
@@ -255,6 +326,19 @@ export function setupOutputsTab(
   $('btn-refresh-outputs').addEventListener('click', () => void refreshOutputs());
   $('btn-download-zip').addEventListener('click', () => void downloadZip());
   $('btn-download-skill-zip').addEventListener('click', () => void downloadSkillZip());
+  $('btn-download-merged-pdf').addEventListener('click', () => void downloadMergedPdf());
+  $('btn-viewer-close').addEventListener('click', () => {
+    $('file-viewer').style.display = 'none';
+    selectedTreePath = '';
+    document.querySelectorAll('.tree-item.is-selected').forEach((el) => el.classList.remove('is-selected'));
+  });
+  $('btn-viewer-copy').addEventListener('click', () => {
+    if (!lastViewerText) return;
+    void navigator.clipboard?.writeText(lastViewerText).then(
+      () => showToast('已复制文件内容'),
+      () => showToast('复制失败，请手动选中复制', 'warn'),
+    );
+  });
   $('btn-delete-job').addEventListener('click', () => void deleteJob());
   $('btn-resume-job').addEventListener('click', () => {
     if (!currentJobId) {

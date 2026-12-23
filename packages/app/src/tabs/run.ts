@@ -1,7 +1,16 @@
-import { Pdf2Skill, isPdf2SkillError, validateSkillName, slugifySkillName } from '@pdf2skill/sdk';
+import {
+  Pdf2Skill,
+  isPdf2SkillError,
+  validateSkillName,
+  slugifySkillName,
+  mergePdfBytes,
+  sha256Hex,
+  MAX_FILE_SIZE,
+} from '@pdf2skill/sdk';
 import type { JobSummary, LogKind, ResettableStage, StageEvent } from '@pdf2skill/sdk';
 import { $, escapeHtml, errInfoOf, showToast } from '../ui/dom';
 import { syncSelect } from '../ui/dropdown';
+import { fmtBytes, triggerBlobDownload } from '../ui/format';
 
 const STAGE_KEYS = ['mineru', 'chunking', 'peeling', 'skill'] as const;
 
@@ -28,11 +37,14 @@ const RESTART_OPTIONS: RestartOption[] = [
 const RESUME_MODES = new Set(['continue', 'from-chunk', 'from-tree']);
 
 let pdf2skill: Pdf2Skill;
-let selectedFile: File | null = null;
+let selectedFiles: File[] = [];
+let selectedMode: 'pdf' | 'markdown' = 'pdf';
 let running = false;
 /** Last name auto-generated from a filename; used to detect it's safe to replace. */
 let autoOutputName = '';
 let resumeJobId = '';
+let lastMergedJobId = '';
+let dragFromIndex: number | null = null;
 let jobSummaries: JobSummary[] = [];
 const MAX_LOG_LINES = 500;
 let logPinned = true;
@@ -166,7 +178,10 @@ function validateOutputNameField(): boolean {
   const hint = $('output-name-hint');
   const value = outputNameInput().value.trim();
   if (!value) {
-    hint.textContent = OUTPUT_NAME_HINT;
+    hint.textContent =
+      selectedFiles.length > 1
+        ? `多 PDF 建议手动填写合集名（未填时默认取首文件「${selectedFiles[0].name}」，纯中文则由 LLM 生成）。${OUTPUT_NAME_HINT}`
+        : OUTPUT_NAME_HINT;
     hint.className = 'field-hint';
     return true;
   }
@@ -179,6 +194,24 @@ function validateOutputNameField(): boolean {
   hint.textContent = '✓ 符合命名规范';
   hint.className = 'field-hint valid';
   return true;
+}
+
+function syncOutputNameFromSelection(): void {
+  const nameInput = outputNameInput();
+  const first = selectedFiles[0];
+  if (!first) {
+    if (nameInput.value === autoOutputName) {
+      nameInput.value = '';
+      autoOutputName = '';
+    }
+    validateOutputNameField();
+    return;
+  }
+  if (!nameInput.value.trim() || nameInput.value === autoOutputName) {
+    autoOutputName = slugifySkillName(first.name.replace(/\.[^.]*$/, ''));
+    nameInput.value = autoOutputName;
+  }
+  validateOutputNameField();
 }
 
 // ── Existing-job resume ───────────────────────────────────────────
@@ -218,13 +251,13 @@ function applyResumeSelection(jobId: string | null): void {
   upload.disabled = isResume;
   $('upload-error').style.display = 'none';
   if (isResume) {
-    // Keep the File in memory: switching back to "不使用已有任务" restores it.
-    $('selected-file').style.display = 'none';
-  } else if (selectedFile) {
-    $('selected-file').style.display = '';
+    // Keep selected files in memory: switching back to "不使用已有任务" restores them.
+    $('input-bundle').style.display = 'none';
+  } else if (selectedFiles.length > 0) {
+    renderInputBundle();
   }
 
-  setSelectDisabled(document.getElementById('input-mode') as HTMLSelectElement, isResume);
+  updateInputModeSelect();
   outputNameInput().disabled = isResume;
   setRestartOptions(!isResume);
   $('btn-start').innerHTML = isResume
@@ -298,10 +331,6 @@ function setImportStatus(text: string): void {
   $('import-status').textContent = text;
 }
 
-function formatMb(bytes: number): string {
-  return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
-}
-
 async function responseError(resp: Response): Promise<string> {
   try {
     const body = await resp.json();
@@ -367,7 +396,7 @@ async function importDiskJob(job: DiskJobSummary, button: HTMLButtonElement): Pr
     if (
       totalBytes > 256 * 1024 * 1024 &&
       !window.confirm(
-        `任务包约 ${formatMb(totalBytes)}，导入会占用较多浏览器内存与存储空间。仍要继续吗？`,
+        `任务包约 ${fmtBytes(totalBytes)}，导入会占用较多浏览器内存与存储空间。仍要继续吗？`,
       )
     ) {
       setImportStatus('已取消');
@@ -376,7 +405,7 @@ async function importDiskJob(job: DiskJobSummary, button: HTMLButtonElement): Pr
 
     const zipBytes = await readBundle(resp, (done, total) => {
       setImportStatus(
-        total ? `下载中 ${formatMb(done)} / ${formatMb(total)}` : `下载中 ${formatMb(done)}`,
+        total ? `下载中 ${fmtBytes(done)} / ${fmtBytes(total)}` : `下载中 ${fmtBytes(done)}`,
       );
     });
 
@@ -459,77 +488,386 @@ async function openImportDialog(): Promise<void> {
   }
 }
 
-// ── File selection ────────────────────────────────────────────────
+// ── File selection & multi-PDF bundle ─────────────────────────────
 
-function selectFile(file: File): void {
-  const ext = file.name.toLowerCase().split('.').pop() || '';
-  if (ext !== 'pdf' && ext !== 'md' && ext !== 'markdown') {
-    showUploadError('仅支持 .pdf 或 .md 文件', '请选择 PDF 或 Markdown 文件');
+function fileExt(name: string): string {
+  return name.toLowerCase().split('.').pop() || '';
+}
+
+function isPdfExt(name: string): boolean {
+  return fileExt(name) === 'pdf';
+}
+
+function isMdExt(name: string): boolean {
+  const ext = fileExt(name);
+  return ext === 'md' || ext === 'markdown';
+}
+
+async function sha256OfFile(file: File): Promise<string> {
+  return sha256Hex(new Uint8Array(await file.arrayBuffer()));
+}
+
+/** Detect duplicate content via SHA-256 across ALL files currently in `selectedFiles`. */
+async function isDuplicateFile(
+  candidate: File,
+  hashCache: Map<File, string>,
+): Promise<boolean> {
+  if (selectedFiles.length === 0) return false;
+  let candidateHash = hashCache.get(candidate);
+  if (!candidateHash) {
+    candidateHash = await sha256OfFile(candidate);
+    hashCache.set(candidate, candidateHash);
+  }
+  for (const existing of selectedFiles) {
+    let existingHash = hashCache.get(existing);
+    if (!existingHash) {
+      existingHash = await sha256OfFile(existing);
+      hashCache.set(existing, existingHash);
+    }
+    if (existingHash === candidateHash) return true;
+  }
+  return false;
+}
+
+let mergingPreview = false;
+
+async function downloadBundleMergedPdf(): Promise<void> {
+  if (running || selectedFiles.length < 2 || mergingPreview) return;
+  const btn = document.getElementById('btn-bundle-download-merged') as HTMLButtonElement | null;
+  mergingPreview = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add('loading');
+  }
+  try {
+    if (lastMergedJobId) {
+      try {
+        const { blob, filename } = await pdf2skill.exportMergedPdf(lastMergedJobId);
+        triggerBlobDownload(blob, filename);
+        showToast(`已开始下载合并 PDF：${filename}`);
+        return;
+      } catch (e) {
+        console.warn('[pdf2skill] exportMergedPdf failed, falling back to browser merge', e);
+        lastMergedJobId = '';
+      }
+    }
+    const sources = await Promise.all(
+      selectedFiles.map(async (file) => ({
+        name: file.name,
+        bytes: new Uint8Array(await file.arrayBuffer()),
+      })),
+    );
+    const mergedBytes = await mergePdfBytes(sources);
+    const rawName = outputNameInput().value.trim();
+    const baseName =
+      (rawName && validateSkillName(rawName).length === 0 ? rawName : '') ||
+      slugifySkillName(selectedFiles[0].name.replace(/\.[^.]*$/, '')) ||
+      'bundle';
+    const filename = `${baseName}-merged.pdf`;
+    const copy = new Uint8Array(new ArrayBuffer(mergedBytes.byteLength));
+    copy.set(mergedBytes);
+    triggerBlobDownload(new Blob([copy], { type: 'application/pdf' }), filename);
+    showToast(`已生成并开始下载：${filename}（${fmtBytes(mergedBytes.byteLength)}）`);
+  } catch (e) {
+    const info = errInfoOf(e);
+    showToast(`合并 PDF 失败：${info.message}`, 'error');
+  } finally {
+    mergingPreview = false;
+    const liveBtn = document.getElementById('btn-bundle-download-merged') as HTMLButtonElement | null;
+    if (liveBtn) {
+      liveBtn.classList.remove('loading');
+      liveBtn.disabled = running;
+    }
+  }
+}
+
+function updateInputModeSelect(): void {
+  const modeSelect = document.getElementById('input-mode') as HTMLSelectElement;
+  modeSelect.value = selectedMode;
+  syncSelect(modeSelect);
+  // Multi-PDF strictly runs in PDF mode; keep single-file selector editable.
+  setSelectDisabled(modeSelect, !!resumeJobId || selectedFiles.length > 1);
+}
+
+function moveFile(from: number, to: number): void {
+  if (running || from === to || to < 0 || to >= selectedFiles.length) return;
+  const [moved] = selectedFiles.splice(from, 1);
+  selectedFiles.splice(to, 0, moved);
+  lastMergedJobId = '';
+  syncOutputNameFromSelection();
+  renderInputBundle();
+}
+
+function removeFileAt(index: number): void {
+  if (running) return;
+  selectedFiles.splice(index, 1);
+  lastMergedJobId = '';
+  if (selectedFiles.length === 0) {
+    selectedMode = 'pdf';
+  }
+  updateInputModeSelect();
+  syncOutputNameFromSelection();
+  renderInputBundle();
+}
+
+function renderInputBundle(): void {
+  const wrap = $('input-bundle');
+  if (resumeJobId || selectedFiles.length === 0) {
+    wrap.style.display = 'none';
+    wrap.innerHTML = '';
     return;
   }
-  if (ext === 'pdf') {
-    if (file.size === 0) {
-      showUploadError('文件为空', '请选择有效的 PDF 文件');
-      return;
-    }
-    if (file.size > 200 * 1024 * 1024) {
-      showUploadError(
-        `文件大小超过 200MB（当前 ${(file.size / 1024 / 1024).toFixed(1)}MB）`,
-        '请拆分文件后重新选择',
-      );
-      return;
-    }
+  wrap.style.display = '';
+  const totalBytes = selectedFiles.reduce((sum, f) => sum + f.size, 0);
+  const isBundle = selectedFiles.length > 1;
+  const overWarn = isBundle && totalBytes > MAX_FILE_SIZE;
+  const locked = running;
+
+  const rowsHtml = selectedFiles
+    .map((f, i) => {
+      const idx = String(i + 1).padStart(2, '0');
+      const handle = isBundle
+        ? `<span class="pb-handle" title="拖拽调整顺序" aria-hidden="true"><i class="ph ph-dots-six-vertical"></i></span>`
+        : '';
+      const orderBtns = isBundle
+        ? `<button type="button" class="pb-ibtn" data-bact="up" data-idx="${i}" ${locked || i === 0 ? 'disabled' : ''} title="上移" aria-label="上移 ${escapeHtml(f.name)}"><i class="ph ph-arrow-up"></i></button>` +
+          `<button type="button" class="pb-ibtn" data-bact="down" data-idx="${i}" ${locked || i === selectedFiles.length - 1 ? 'disabled' : ''} title="下移" aria-label="下移 ${escapeHtml(f.name)}"><i class="ph ph-arrow-down"></i></button>`
+        : '';
+      return `
+        <div class="pb-row" draggable="${isBundle && !locked ? 'true' : 'false'}" data-idx="${i}">
+          <span class="pb-idx">${handle}${idx}</span>
+          <span class="pb-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+          <span class="pb-size">${fmtBytes(f.size)}</span>
+          <span class="pb-actions">
+            ${orderBtns}
+            <button type="button" class="pb-ibtn is-danger" data-bact="remove" data-idx="${i}" ${locked ? 'disabled' : ''} title="移除" aria-label="移除 ${escapeHtml(f.name)}"><i class="ph ph-x"></i></button>
+          </span>
+        </div>`;
+    })
+    .join('');
+
+  const mergedBtnTitle = lastMergedJobId
+    ? `直接下载已生成的合并 PDF（${lastMergedJobId}-merged.pdf）`
+    : '按上方顺序在浏览器内直接合并并下载 PDF（无需等待流水线完成）';
+
+  const footerHtml = isBundle
+    ? `<div class="pb-foot">
+        <span class="pb-summary">已选 <strong>${selectedFiles.length}</strong> 个 PDF · 共 <span class="pb-total">${fmtBytes(totalBytes)}</span>（按上方顺序解析并合并）</span>
+        <div class="pb-foot-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-bundle-clear" ${locked ? 'disabled' : ''}>清空</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-bundle-download-merged" ${locked || mergingPreview ? 'disabled' : ''} title="${escapeHtml(mergedBtnTitle)}"><i class="ph ph-file-pdf"></i>下载合并 PDF</button>
+        </div>
+      </div>`
+    : `<div class="pb-foot">
+        <span class="pb-summary">单文件模式（${selectedMode === 'pdf' ? '继续拖入 PDF 可组成合集' : 'Markdown 跳过解析'}）· <span class="pb-total">${fmtBytes(totalBytes)}</span></span>
+        <div class="pb-foot-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-bundle-clear" ${locked ? 'disabled' : ''}>移除</button>
+        </div>
+      </div>`;
+
+  const warnHtml = overWarn
+    ? `<div class="pb-warn"><i class="ph ph-warning"></i><span>总大小已超过 200MB（${fmtBytes(totalBytes)}），浏览器内存占用较高，merged.pdf 生成可能较慢或失败（不影响 Skill 生成）。</span></div>`
+    : '';
+
+  wrap.innerHTML =
+    `<div class="pb-head"><span>#</span><span>${isBundle ? '源 PDF 文档（可拖拽排序）' : '已选输入文档'}</span><span class="pb-head-size">大小</span><span class="pb-head-act">操作</span></div>` +
+    `<div class="pb-body">${rowsHtml}</div>` +
+    footerHtml +
+    warnHtml;
+
+  wrap.querySelectorAll<HTMLButtonElement>('[data-bact]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (running) return;
+      const idx = Number(btn.dataset.idx);
+      const act = btn.dataset.bact;
+      if (act === 'up') moveFile(idx, idx - 1);
+      else if (act === 'down') moveFile(idx, idx + 1);
+      else if (act === 'remove') removeFileAt(idx);
+    });
+  });
+
+  if (isBundle && !locked) {
+    wrap.querySelectorAll<HTMLElement>('.pb-row').forEach((row) => {
+      const idx = Number(row.dataset.idx);
+      row.addEventListener('dragstart', (e) => {
+        if (running) {
+          e.preventDefault();
+          return;
+        }
+        dragFromIndex = idx;
+        row.classList.add('is-dragging');
+        e.dataTransfer?.setData('text/plain', String(idx));
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+      });
+      row.addEventListener('dragend', () => {
+        dragFromIndex = null;
+        wrap.querySelectorAll('.pb-row').forEach((el) => el.classList.remove('is-dragging', 'is-drop-target'));
+      });
+      row.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        if (dragFromIndex !== null && dragFromIndex !== idx) {
+          row.classList.add('is-drop-target');
+        }
+      });
+      row.addEventListener('dragleave', () => row.classList.remove('is-drop-target'));
+      row.addEventListener('drop', (e) => {
+        e.preventDefault();
+        row.classList.remove('is-drop-target');
+        const from = dragFromIndex;
+        dragFromIndex = null;
+        if (from !== null && from !== idx) moveFile(from, idx);
+      });
+    });
   }
+
+  document.getElementById('btn-bundle-clear')?.addEventListener('click', () => {
+    if (running) return;
+    selectedFiles = [];
+    selectedMode = 'pdf';
+    lastMergedJobId = '';
+    updateInputModeSelect();
+    syncOutputNameFromSelection();
+    renderInputBundle();
+  });
+  document.getElementById('btn-bundle-download-merged')?.addEventListener('click', () => {
+    void downloadBundleMergedPdf();
+  });
+}
+
+async function addFiles(fileList: FileList | File[]): Promise<void> {
+  const incoming = Array.from(fileList);
+  if (incoming.length === 0) return;
+
+  const hasNonSupported = incoming.some((f) => !isPdfExt(f.name) && !isMdExt(f.name));
+  if (hasNonSupported) {
+    showUploadError('仅支持 .pdf 或 .md 文件', '请移除其他格式的文件后重新选择');
+    return;
+  }
+
+  const incomingHasMd = incoming.some((f) => isMdExt(f.name));
+  const incomingHasPdf = incoming.some((f) => isPdfExt(f.name));
+
+  // Q2: Multi-file mode strictly supports multiple .pdf files only.
+  if (incoming.length > 1 && incomingHasMd) {
+    showUploadError(
+      '多文件模式仅支持多个 .pdf 文件合并',
+      '不支持多 .md 或 .pdf + .md 混传；请只选择多个 PDF，或单独上传 1 个 Markdown 文件',
+    );
+    return;
+  }
+
   if (resumeJobId) {
     resumeJobSelect().value = '';
     syncSelect(resumeJobSelect());
     applyResumeSelection(null);
   }
-  $('upload-error').style.display = 'none';
-  selectedFile = file;
-  // Clearing the inline style restores the stylesheet's flex layout.
-  $('selected-file').style.display = '';
-  $('selected-file-name').textContent = file.name;
-  $('selected-file-size').textContent = `${(file.size / 1024).toFixed(1)}KB`;
-  const modeSelect = document.getElementById('input-mode') as HTMLSelectElement;
-  modeSelect.value = ext === 'pdf' ? 'pdf' : 'markdown';
-  syncSelect(modeSelect);
 
-  // Refresh an auto-generated output name when a different file is selected:
-  // the name doubles as the job id, so a stale value would resume the previous
-  // file's checkpoint instead of processing the new one. A hand-edited name is
-  // preserved. Non-ASCII stems stay empty so the pipeline auto-generates one.
-  const nameInput = outputNameInput();
-  if (!nameInput.value.trim() || nameInput.value === autoOutputName) {
-    autoOutputName = slugifySkillName(file.name.replace(/\.[^.]*$/, ''));
-    nameInput.value = autoOutputName;
+  if (incomingHasMd) {
+    const mdFile = incoming[0];
+    if (selectedFiles.length > 0 && selectedMode === 'pdf') {
+      showUploadError(
+        '多文件模式仅支持多个 .pdf 文件合并',
+        '当前列表中已有 PDF；如需改用 Markdown，请先清空列表',
+      );
+      return;
+    }
+    $('upload-error').style.display = 'none';
+    selectedFiles = [mdFile];
+    selectedMode = 'markdown';
+    lastMergedJobId = '';
+    updateInputModeSelect();
+    syncOutputNameFromSelection();
+    renderInputBundle();
+    return;
   }
-  validateOutputNameField();
+
+  // Incoming are strictly PDFs
+  if (selectedMode === 'markdown' && selectedFiles.length > 0) {
+    selectedFiles = [];
+  }
+  selectedMode = 'pdf';
+
+  let addedCount = 0;
+  let skippedDupes = 0;
+  const rejected: string[] = [];
+  const hashCache = new Map<File, string>();
+
+  for (const file of incoming) {
+    if (file.size === 0) {
+      rejected.push(`${file.name}（空文件）`);
+      continue;
+    }
+    if (file.size > MAX_FILE_SIZE) {
+      rejected.push(`${file.name}（超过单文件 200MB 上限，当前 ${fmtBytes(file.size)}）`);
+      continue;
+    }
+    try {
+      if (await isDuplicateFile(file, hashCache)) {
+        skippedDupes++;
+        continue;
+      }
+    } catch (e) {
+      const info = errInfoOf(e);
+      rejected.push(`${file.name}（读取或校验失败：${info.message}）`);
+      continue;
+    }
+    selectedFiles.push(file);
+    addedCount++;
+  }
+
+  if (rejected.length > 0) {
+    showUploadError(
+      `以下文件未添加：${rejected.join('、')}`,
+      '单份 PDF 需可读、非空且不超过 200MB；请检查文件后重试',
+    );
+  } else {
+    $('upload-error').style.display = 'none';
+  }
+
+  if (skippedDupes > 0) {
+    showToast(`已跳过 ${skippedDupes} 个重复文件`, 'warn');
+  } else if (addedCount > 0 && incomingHasPdf && selectedFiles.length > 1) {
+    showToast(`已加入 ${addedCount} 份 PDF（当前共 ${selectedFiles.length} 份）`);
+  }
+
+  if (addedCount > 0) {
+    lastMergedJobId = '';
+  }
+  updateInputModeSelect();
+  syncOutputNameFromSelection();
+  renderInputBundle();
 }
 
 function setupDropzone(): void {
   const zone = $('dropzone');
   const input = $('upload-input') as HTMLInputElement;
-  zone.addEventListener('click', () => input.click());
-  // The dropzone is a div with role=button; give keyboard users the same path.
+  const blocked = () => running || !!resumeJobId;
+  zone.addEventListener('click', () => {
+    if (!blocked()) input.click();
+  });
   zone.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
+    if ((e.key === 'Enter' || e.key === ' ') && !blocked()) {
       e.preventDefault();
       input.click();
     }
   });
   input.addEventListener('change', () => {
-    if (input.files && input.files.length > 0) selectFile(input.files[0]);
+    if (!blocked() && input.files && input.files.length > 0) {
+      void addFiles(input.files);
+    }
+    input.value = '';
   });
   zone.addEventListener('dragover', (e) => {
     e.preventDefault();
-    zone.classList.add('drag-over');
+    if (!blocked()) zone.classList.add('drag-over');
   });
   zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
   zone.addEventListener('drop', (e) => {
     e.preventDefault();
     zone.classList.remove('drag-over');
-    if (e.dataTransfer && e.dataTransfer.files.length > 0) selectFile(e.dataTransfer.files[0]);
+    if (!blocked() && e.dataTransfer && e.dataTransfer.files.length > 0) {
+      void addFiles(e.dataTransfer.files);
+    }
   });
 }
 
@@ -540,6 +878,16 @@ function setRunning(isRunning: boolean): void {
   $('panel-run').setAttribute('aria-busy', String(isRunning));
   ($('btn-start') as HTMLButtonElement).disabled = isRunning;
   $('btn-stop').style.display = isRunning ? 'inline-flex' : 'none';
+  const dropBlocked = isRunning || !!resumeJobId;
+  const zone = $('dropzone');
+  zone.classList.toggle('disabled', dropBlocked);
+  zone.setAttribute('aria-disabled', String(dropBlocked));
+  zone.tabIndex = dropBlocked ? -1 : 0;
+  ($('upload-input') as HTMLInputElement).disabled = dropBlocked;
+  setSelectDisabled(resumeJobSelect(), isRunning);
+  outputNameInput().disabled = isRunning || !!resumeJobId;
+  setSelectDisabled(document.getElementById('restart-mode') as HTMLSelectElement, isRunning);
+  renderInputBundle();
 }
 
 function setStatus(label: string, cls: string, dot = false): void {
@@ -548,7 +896,7 @@ function setStatus(label: string, cls: string, dot = false): void {
 
 async function startPipeline(): Promise<void> {
   const resumeId = resumeJobId;
-  if (!resumeId && !selectedFile) {
+  if (!resumeId && selectedFiles.length === 0) {
     showToast('请先选择输入文件或已有任务', 'warn');
     return;
   }
@@ -574,22 +922,40 @@ async function startPipeline(): Promise<void> {
   resetPipelineProgress();
   setRunning(true);
   setStatus('运行中', 'status-running', true);
+  lastMergedJobId = '';
 
   try {
+    const runOpts = {
+      outputName: outputName || undefined,
+      restart: restartMode === 'restart',
+      fromStage: RESTART_MODE_TO_STAGE[restartMode],
+    };
     const result = resumeId
       ? await pdf2skill.resume(resumeId, {
           fromStage: RESTART_MODE_TO_STAGE[restartMode],
         })
-      : await pdf2skill.run(
-          { kind: mode, file: selectedFile!, name: selectedFile!.name },
-          {
-            outputName: outputName || undefined,
-            restart: restartMode === 'restart',
-            fromStage: RESTART_MODE_TO_STAGE[restartMode],
-          },
-        );
+      : selectedFiles.length > 1
+        ? await pdf2skill.run(
+            {
+              kind: 'pdf-bundle',
+              name: selectedFiles[0].name,
+              files: selectedFiles.map((file) => ({ file, name: file.name })),
+            },
+            runOpts,
+          )
+        : await pdf2skill.run(
+            { kind: mode, file: selectedFiles[0], name: selectedFiles[0].name },
+            runOpts,
+          );
+    if (result.hasMergedPdf) {
+      lastMergedJobId = result.jobId;
+    }
     setStatus('完成', 'status-done');
-    showToast(`技能库已生成: ${result.skillName}（${result.referenceCount} 个引用文件）`);
+    if (result.mergedPdfError) {
+      showToast(`技能库已生成：${result.skillName}（合并 PDF 未生成，详见日志）`, 'warn');
+    } else {
+      showToast(`技能库已生成: ${result.skillName}（${result.referenceCount} 个引用文件）`);
+    }
   } catch (e) {
     if (isPdf2SkillError(e) && e.code === 'ABORTED') {
       setStatus('已停止', 'status-failed');
@@ -623,7 +989,9 @@ async function startPipeline(): Promise<void> {
 export function setupRunTab(sdkInstance: Pdf2Skill): void {
   pdf2skill = sdkInstance;
   setupDropzone();
-  outputNameInput().addEventListener('input', validateOutputNameField);
+  outputNameInput().addEventListener('input', () => {
+    validateOutputNameField();
+  });
   $('btn-start').addEventListener('click', () => void startPipeline());
   $('btn-stop').addEventListener('click', () => pdf2skill.abort());
   resumeJobSelect().addEventListener('change', (e) => {

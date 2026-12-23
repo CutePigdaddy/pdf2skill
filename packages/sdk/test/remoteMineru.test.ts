@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import { PDFDocument } from 'pdf-lib';
-import { RemoteMinerUClient } from '../src/mineru/mineruClient';
+import { BATCH_UPLOAD_LIMIT, RemoteMinerUClient } from '../src/mineru/mineruClient';
 import { defaultConfig } from '../src/config';
 import { Pdf2SkillError } from '../src/errors';
-import { dirExists, fileExists, getDir, readBytes } from '../src/storage/opfs';
+import { dirExists, ensureDir, fileExists, getDir, readBytes, readText } from '../src/storage/opfs';
 import { mockOpfsRoot } from './helpers/mockOpfs';
 
 async function makePdf(pageCount: number): Promise<Uint8Array<ArrayBuffer>> {
@@ -13,48 +13,118 @@ async function makePdf(pageCount: number): Promise<Uint8Array<ArrayBuffer>> {
   return new Uint8Array(await doc.save());
 }
 
-async function makeZip(partIndex: number, withImage: boolean): Promise<Uint8Array<ArrayBuffer>> {
+async function makeZip(
+  label: string,
+  imageBytes?: Uint8Array,
+): Promise<Uint8Array<ArrayBuffer>> {
   const zip = new JSZip();
-  zip.file('book/auto/book.md', `Content of part ${partIndex}`);
-  if (withImage) zip.file('book/auto/images/fig1.png', new Uint8Array([1, 2, 3]));
+  zip.file('book/auto/book.md', `${label} ![fig](images/fig1.png)`);
+  if (imageBytes) zip.file('book/auto/images/fig1.png', imageBytes);
   return new Uint8Array(await zip.generateAsync({ type: 'arraybuffer' }));
 }
 
 const jsonResponse = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-/** Mock the proxy backend's four MinerU routes; returns captured upload filenames. */
-function stubFetch(opts: { download?: () => Promise<Response> } = {}): { uploadedNames: string[] } {
+interface CapturedBatch {
+  batchId: string;
+  files: Array<{ name: string; data_id?: string }>;
+}
+
+/** Mock the proxy backend's four MinerU routes with full multi-file batch support. */
+function stubFetch(
+  opts: {
+    download?: (zipUrl: string) => Promise<Response>;
+    reverseResults?: boolean;
+    failDataId?: { dataId: string; errCode: string; errMsg: string };
+    imageBytesByName?: Record<string, Uint8Array>;
+  } = {},
+): {
+  batches: CapturedBatch[];
+  uploadedNames: string[];
+  polledBatchIds: string[];
+} {
+  const batches: CapturedBatch[] = [];
   const uploadedNames: string[] = [];
+  const polledBatchIds: string[] = [];
+  const batchFiles = new Map<string, Array<{ name: string; data_id?: string; zipId: string }>>();
+  const zipInfo = new Map<string, { name: string; dataId: string; idx: number }>();
   let batchSeq = 0;
+  let fileSeq = 0;
+
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
     if (url.endsWith('/api/mineru/file-urls/batch')) {
       batchSeq += 1;
-      const body = JSON.parse(String(init?.body)) as { files: { name: string }[] };
-      uploadedNames.push(body.files[0].name);
+      const batchId = `batch-${batchSeq}`;
+    const body = JSON.parse(String(init?.body)) as {
+      files: Array<{ name: string; data_id?: string; enable_formula?: boolean; enable_table?: boolean; language?: string }>;
+      enable_formula?: boolean;
+      enable_table?: boolean;
+      language?: string;
+    };
+    expect(typeof body.enable_formula).toBe('boolean');
+    expect(typeof body.enable_table).toBe('boolean');
+    expect(typeof body.language).toBe('string');
+    for (const f of body.files) {
+      expect(f.enable_formula).toBeUndefined();
+      expect(f.enable_table).toBeUndefined();
+      expect(f.language).toBeUndefined();
+    }
+      batches.push({ batchId, files: body.files });
+      const tracked = body.files.map((f) => {
+        fileSeq += 1;
+        const zipId = `file-${fileSeq}`;
+        uploadedNames.push(f.name);
+        zipInfo.set(zipId, { name: f.name, dataId: f.data_id ?? '', idx: fileSeq });
+        return { ...f, zipId };
+      });
+      batchFiles.set(batchId, tracked);
       return jsonResponse({
         code: 0,
-        data: { batch_id: `batch-${batchSeq}`, file_urls: [`https://upload.example/part-${batchSeq}`] },
+        data: {
+          batch_id: batchId,
+          file_urls: tracked.map((f) => `https://upload.example/${f.zipId}`),
+        },
       });
     }
     if (url.includes('/api/mineru/upload')) return jsonResponse({ ok: true });
     if (url.includes('/api/mineru/extract-results/batch/')) {
-      const n = url.split('/batch/')[1].replace('batch-', '');
-      return jsonResponse({
-        code: 0,
-        data: { extract_result: [{ state: 'done', full_zip_url: `https://download.example/part-${n}.zip` }] },
+      const batchId = decodeURIComponent(url.split('/batch/')[1]);
+      polledBatchIds.push(batchId);
+      const tracked = batchFiles.get(batchId) ?? [];
+      const results = tracked.map((f) => {
+        if (opts.failDataId && f.data_id === opts.failDataId.dataId) {
+          return {
+            data_id: f.data_id,
+            file_name: f.name,
+            state: 'failed',
+            err_code: opts.failDataId.errCode,
+            err_msg: opts.failDataId.errMsg,
+          };
+        }
+        return {
+          data_id: f.data_id,
+          file_name: f.name,
+          state: 'done',
+          full_zip_url: `https://download.example/${f.zipId}.zip`,
+        };
       });
+      if (opts.reverseResults) results.reverse();
+      return jsonResponse({ code: 0, data: { extract_result: results } });
     }
     if (url.includes('/api/mineru/download')) {
-      if (opts.download) return opts.download();
       const target = new URL(url, 'http://x').searchParams.get('url') ?? '';
-      const n = Number(target.match(/part-(\d+)\.zip/)?.[1] ?? 0);
-      return new Response(await makeZip(n, n === 1), { status: 200 });
+      if (opts.download) return opts.download(target);
+      const zipId = target.match(/(file-\d+)\.zip/)?.[1] ?? '';
+      const info = zipInfo.get(zipId);
+      const label = info ? `Content of ${info.name}` : 'Content of unknown';
+      const imgBytes = info ? opts.imageBytesByName?.[info.name] : undefined;
+      return new Response(await makeZip(label, imgBytes), { status: 200 });
     }
     throw new Error(`unexpected fetch: ${url}`);
   });
-  return { uploadedNames };
+  return { batches, uploadedNames, polledBatchIds };
 }
 
 afterEach(() => {
@@ -62,16 +132,26 @@ afterEach(() => {
 });
 
 describe('RemoteMinerUClient.process', () => {
-  it('splits an over-limit PDF, writes parts to splits/, and joins with part separators', async () => {
+  it('splits an over-limit PDF into one shared batch request and one shared poll', async () => {
     const config = defaultConfig();
     config.pdf.page_limit = 2;
     const client = new RemoteMinerUClient(config);
     const root = mockOpfsRoot();
-    const { uploadedNames } = stubFetch();
+    const { batches, uploadedNames, polledBatchIds } = stubFetch({
+      imageBytesByName: { 'book_part01.pdf': new Uint8Array([1, 2, 3]) },
+    });
 
     const md = await client.process(await makePdf(3), 'book.pdf', root);
 
-    expect(md).toBe('Content of part 1\n\n---\n\n# Part 2\n\nContent of part 2');
+    expect(md).toBe(
+      'Content of book_part01.pdf ![fig](images/fig1.png)\n\n---\n\n# Part 2\n\nContent of book_part02.pdf ![fig](images/fig1.png)',
+    );
+    expect(batches).toHaveLength(1);
+    expect(batches[0].files.map((f) => f.name)).toEqual(['book_part01.pdf', 'book_part02.pdf']);
+    const dataIds = batches[0].files.map((f) => f.data_id);
+    expect(new Set(dataIds).size).toBe(2);
+    expect(dataIds.every((id) => typeof id === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(id))).toBe(true);
+    expect(polledBatchIds).toEqual(['batch-1']);
     expect(uploadedNames).toEqual(['book_part01.pdf', 'book_part02.pdf']);
 
     // Python: splits are written to output_dir/splits/ when over the limit
@@ -93,11 +173,13 @@ describe('RemoteMinerUClient.process', () => {
     config.pdf.page_limit = 5;
     const client = new RemoteMinerUClient(config);
     const root = mockOpfsRoot();
-    const { uploadedNames } = stubFetch();
+    const { batches, uploadedNames, polledBatchIds } = stubFetch();
 
     const md = await client.process(await makePdf(3), 'book.pdf', root);
 
-    expect(md).toBe('Content of part 1');
+    expect(md).toBe('Content of book.pdf ![fig](images/fig1.png)');
+    expect(batches).toHaveLength(1);
+    expect(polledBatchIds).toEqual(['batch-1']);
     expect(uploadedNames).toEqual(['book.pdf']);
     expect(await dirExists(root, 'splits')).toBe(false);
   });
@@ -125,5 +207,121 @@ describe('RemoteMinerUClient.process', () => {
     expect((err as Pdf2SkillError).code).toBe('MINERU_DOWNLOAD');
     expect((err as Pdf2SkillError).message).toBe('下载 MinerU 结果失败: boom');
     expect((err as Pdf2SkillError).advice).toBe('请检查网络连接后重试');
+  });
+});
+
+describe('RemoteMinerUClient.processBatchSources', () => {
+  it('batches multiple sources (including splits) into one call, matches out-of-order results by data_id, handles image collisions, and invokes onSourceCompleted', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 2;
+    const client = new RemoteMinerUClient(config);
+    const root = mockOpfsRoot();
+    const sourcesRoot = await ensureDir(root, 'sources');
+    const sharedImagesDir = await ensureDir(root, 'images');
+    const dirA = await ensureDir(sourcesRoot, '01_alpha');
+    const dirB = await ensureDir(sourcesRoot, '02_beta');
+
+    const { batches, polledBatchIds } = stubFetch({
+      reverseResults: true,
+      imageBytesByName: {
+        'alpha_part01.pdf': new Uint8Array([1, 1, 1]),
+        'beta.pdf': new Uint8Array([2, 2, 2]),
+      },
+    });
+
+    const completed: Array<{ index: number; markdown: string }> = [];
+    const outputs = await client.processBatchSources(
+      [
+        { index: 1, name: 'beta.pdf', bytes: await makePdf(1), sourceDir: dirB, prefix: '02' },
+        { index: 0, name: 'alpha.pdf', bytes: await makePdf(3), sourceDir: dirA, prefix: '01' },
+      ],
+      sharedImagesDir,
+      async (sourceIndex, markdown) => {
+        completed.push({ index: sourceIndex, markdown });
+      },
+    );
+
+    expect(batches).toHaveLength(1);
+    expect(batches[0].files.map((f) => f.name)).toEqual([
+      'alpha_part01.pdf',
+      'alpha_part02.pdf',
+      'beta.pdf',
+    ]);
+    expect(batches[0].files.map((f) => f.data_id)).toEqual(['s01_p01', 's01_p02', 's02_p01']);
+    expect(polledBatchIds).toEqual(['batch-1']);
+
+    // Results and callback are ordered by source.index and matched by data_id despite reversed response.
+    expect(outputs.map((o) => o.index)).toEqual([0, 1]);
+    expect(completed.map((c) => c.index)).toEqual([0, 1]);
+    expect(outputs[0].markdown).toBe(
+      'Content of alpha_part01.pdf ![fig](images/fig1.png)\n\n---\n\n# Part 2\n\nContent of alpha_part02.pdf ![fig](images/fig1.png)',
+    );
+    expect(outputs[1].markdown).toBe('Content of beta.pdf ![fig](images/02_fig1.png)');
+
+    expect(await readText(dirA, 'full.md')).toBe(outputs[0].markdown);
+    expect(await readText(dirB, 'full.md')).toBe(outputs[1].markdown);
+    expect(Array.from(await readBytes(sharedImagesDir, 'fig1.png'))).toEqual([1, 1, 1]);
+    expect(Array.from(await readBytes(sharedImagesDir, '02_fig1.png'))).toEqual([2, 2, 2]);
+  });
+
+  it('chunks submissions exceeding BATCH_UPLOAD_LIMIT (50) into sequential batches of 50 + 2', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 5;
+    const client = new RemoteMinerUClient(config);
+    const root = mockOpfsRoot();
+    const sourcesRoot = await ensureDir(root, 'sources');
+    const sharedImagesDir = await ensureDir(root, 'images');
+    const singlePagePdf = await makePdf(1);
+
+    const sources = [];
+    for (let i = 0; i < BATCH_UPLOAD_LIMIT + 2; i++) {
+      const prefix = String(i + 1).padStart(2, '0');
+      sources.push({
+        index: i,
+        name: `doc_${prefix}.pdf`,
+        bytes: singlePagePdf,
+        sourceDir: await ensureDir(sourcesRoot, `${prefix}_doc`),
+        prefix,
+      });
+    }
+
+    const { batches, polledBatchIds } = stubFetch();
+    const outputs = await client.processBatchSources(sources, sharedImagesDir);
+
+    expect(batches).toHaveLength(2);
+    expect(batches[0].files).toHaveLength(50);
+    expect(batches[1].files).toHaveLength(2);
+    expect(polledBatchIds).toEqual(['batch-1', 'batch-2']);
+    expect(outputs).toHaveLength(52);
+    expect(outputs[0].markdown).toContain('Content of doc_01.pdf');
+    expect(outputs[51].markdown).toContain('Content of doc_52.pdf');
+  });
+
+  it('fails immediately with mineruError mentioning the failing filename when any batch item fails', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 5;
+    const client = new RemoteMinerUClient(config);
+    const root = mockOpfsRoot();
+    const sourcesRoot = await ensureDir(root, 'sources');
+    const sharedImagesDir = await ensureDir(root, 'images');
+    const pdf = await makePdf(1);
+
+    stubFetch({
+      failDataId: { dataId: 's02_p01', errCode: '-60003', errMsg: 'corrupt file' },
+    });
+
+    const err = await client
+      .processBatchSources(
+        [
+          { index: 0, name: 'ok.pdf', bytes: pdf, sourceDir: await ensureDir(sourcesRoot, '01_ok'), prefix: '01' },
+          { index: 1, name: 'broken.pdf', bytes: pdf, sourceDir: await ensureDir(sourcesRoot, '02_broken'), prefix: '02' },
+        ],
+        sharedImagesDir,
+      )
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(Pdf2SkillError);
+    expect((err as Pdf2SkillError).code).toBe('MINERU_FILE');
+    expect((err as Pdf2SkillError).message).toContain('broken.pdf');
   });
 });

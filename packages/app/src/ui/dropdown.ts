@@ -47,7 +47,7 @@ function open(menu: HTMLElement, trigger: HTMLElement, sel: HTMLSelectElement): 
   buildMenu(sel, menu, trigger);
   // drop up when there is no room below the trigger
   const rect = trigger.getBoundingClientRect();
-  menu.classList.toggle('up', rect.bottom + 280 > window.innerHeight && rect.top > 300);
+  menu.parentElement!.classList.toggle('up', rect.bottom + 280 > window.innerHeight && rect.top > 300);
   menu.parentElement!.classList.add('open');
   trigger.setAttribute('aria-expanded', 'true');
   OPEN_MENUS.add(menu);

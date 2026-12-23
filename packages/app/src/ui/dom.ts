@@ -15,13 +15,19 @@ const TOAST_ICONS: Record<ToastKind, string> = {
   error: 'ph-x-circle',
 };
 
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
 export function showToast(msg: string, kind: ToastKind = 'success'): void {
   const t = document.getElementById('toast');
   if (!t) return;
+  if (toastTimer) clearTimeout(toastTimer);
   t.innerHTML = `<i class="ph ${TOAST_ICONS[kind]}"></i><span>${escapeHtml(msg)}</span>`;
   t.classList.remove('toast-success', 'toast-warn', 'toast-error');
   t.classList.add('toast-' + kind, 'show');
-  setTimeout(() => t.classList.remove('show'), kind === 'success' ? 2000 : 3200);
+  toastTimer = setTimeout(() => {
+    t.classList.remove('show');
+    toastTimer = null;
+  }, kind === 'success' ? 2200 : 3400);
 }
 
 export interface ErrorInfo {

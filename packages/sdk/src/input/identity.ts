@@ -1,12 +1,42 @@
-import type { InputIdentity, InputKind } from '../types';
+import type { InputIdentity, InputKind, InputSourceIdentity } from '../types';
 import { Pdf2SkillError } from '../errors';
 import { validatePdfFull } from '../pdf/validator';
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
+export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   const buffer = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(buffer).set(bytes);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buffer));
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function inspectBundleInput(
+  name: string,
+  sources: Array<{ name: string; bytes: Uint8Array }>,
+): Promise<InputIdentity> {
+  if (sources.length < 2) {
+    throw new Pdf2SkillError(
+      'INPUT_INVALID',
+      '多 PDF 合集至少需要 2 份 PDF 文件',
+      '请再添加至少 1 份 PDF 文件，或直接以单文件运行',
+      'mineru',
+    );
+  }
+  const sourceIdentities: InputSourceIdentity[] = [];
+  for (const src of sources) {
+    const issue = await validatePdfFull(src.bytes, src.name);
+    if (issue) {
+      throw new Pdf2SkillError(
+        issue.code,
+        `${src.name}: ${issue.message}`,
+        issue.advice,
+        'mineru',
+      );
+    }
+    sourceIdentities.push({ name: src.name, sha256: await sha256Hex(src.bytes) });
+  }
+  const manifest = sourceIdentities.map((s) => `${s.name}\0${s.sha256}`).join('\n');
+  const sha256 = await sha256Hex(new TextEncoder().encode(manifest));
+  return { kind: 'pdf', name, sha256, sources: sourceIdentities };
 }
 
 export async function inspectInput(
@@ -37,13 +67,23 @@ export function sameInputIdentity(
   left: InputIdentity | undefined,
   right: InputIdentity | undefined,
 ): boolean {
-  return (
-    !!left &&
-    !!right &&
-    left.kind === right.kind &&
-    left.name === right.name &&
-    left.sha256 === right.sha256
-  );
+  if (
+    !left ||
+    !right ||
+    left.kind !== right.kind ||
+    left.name !== right.name ||
+    left.sha256 !== right.sha256
+  ) {
+    return false;
+  }
+  const ls = left.sources;
+  const rs = right.sources;
+  if (!ls && !rs) return true;
+  if (!ls || !rs || ls.length !== rs.length) return false;
+  for (let i = 0; i < ls.length; i++) {
+    if (ls[i].name !== rs[i].name || ls[i].sha256 !== rs[i].sha256) return false;
+  }
+  return true;
 }
 
 export function assertInputIdentity(

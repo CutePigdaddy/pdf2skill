@@ -10,8 +10,8 @@ import {
   readText,
 } from '../storage/opfs';
 
-/** SDK bookkeeping files that never appear in a Python outputs/ directory. */
-const EXCLUDED_FILES = new Set(['job.json', 'input.pdf']);
+/** SDK bookkeeping files and separate heavy PDF downloads omitted from job zip. */
+const EXCLUDED_FILES = new Set(['job.json', 'input.pdf', 'merged.pdf']);
 /** Internal caches are resumable state, not downloadable output. */
 const EXCLUDED_DIRS = new Set(['peeling_cache']);
 const SKILL_DIR = 'generated_skills';

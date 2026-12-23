@@ -89,15 +89,28 @@ export interface Pdf2SkillConfig {
 
 export type InputKind = 'pdf' | 'markdown';
 
-export interface InputIdentity {
-  kind: InputKind;
+export interface InputSourceIdentity {
   name: string;
   sha256: string;
 }
 
+export interface InputIdentity {
+  kind: InputKind;
+  name: string;
+  sha256: string;
+  /** Present only for multi-PDF Input Bundles; ordered and order-sensitive. */
+  sources?: InputSourceIdentity[];
+}
+
+export interface RunInputFile {
+  file: File | Blob;
+  name: string;
+}
+
 export type RunInput =
   | { kind: 'pdf'; file: File | Blob; name: string }
-  | { kind: 'markdown'; file: File | Blob; name: string };
+  | { kind: 'markdown'; file: File | Blob; name: string }
+  | { kind: 'pdf-bundle'; files: RunInputFile[]; name: string };
 
 export interface RunOptions {
   fromStage?: ResettableStage;
@@ -117,12 +130,20 @@ export interface RunResult {
   skillName: string;
   skillMd: string;
   referenceCount: number;
+  hasMergedPdf?: boolean;
+  mergedPdfError?: string;
 }
 
 /** A ready-to-install skill zip (SKILL.md + references at the archive root). */
 export interface SkillZipResult {
   blob: Blob;
   skillName: string;
+}
+
+/** Downloadable merged PDF generated from a multi-PDF Input Bundle. */
+export interface MergedPdfResult {
+  blob: Blob;
+  filename: string;
 }
 
 // ── Jobs / storage ──────────────────────────────────────────────────
@@ -132,11 +153,14 @@ export interface JobMeta {
   inputName: string;
   completedStages: StageName[];
   updatedAt: number;
+  mergedPdfError?: string;
 }
 
 export interface JobSummary extends JobMeta {
   /** Stage 1 checkpoint exists and its markdown file is still present. */
   resumable: boolean;
+  /** True when a merged.pdf artifact exists in the job directory. */
+  hasMergedPdf?: boolean;
 }
 
 export interface OutputTreeNode {

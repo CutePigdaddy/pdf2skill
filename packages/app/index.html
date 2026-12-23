@@ -22,7 +22,7 @@
     <div class="tab" data-tab="run" role="tab" aria-selected="false" tabindex="-1">运行</div>
     <div class="tab" data-tab="outputs" role="tab" aria-selected="false" tabindex="-1">输出</div>
   </div>
-  <span class="health-badge bad" id="health-badge"><span class="dot"></span><span id="health-text">后端未连接</span></span>
+  <span class="health-badge checking" id="health-badge"><span class="dot"></span><span id="health-text">检测后端连接中…</span></span>
 </nav>
 
 <!-- ═══ Tutorial Panel ═══ -->
@@ -143,19 +143,19 @@
   <div class="stage-cards" id="stage-cards">
     <div class="stage-card">
       <div class="stage-head"><span class="stage-num">1</span><span class="stage-label">Chunking</span></div>
-      <label class="mt-sm">Provider</label>
+      <label class="mt-sm" for="chunk-provider">Provider</label>
       <select id="chunk-provider"></select>
       <div class="stage-model"><strong>当前模型</strong><span id="chunk-model-display">未配置</span></div>
     </div>
     <div class="stage-card">
       <div class="stage-head"><span class="stage-num">2</span><span class="stage-label">Peeling</span></div>
-      <label class="mt-sm">Provider</label>
+      <label class="mt-sm" for="peel-provider">Provider</label>
       <select id="peel-provider"></select>
       <div class="stage-model"><strong>当前模型</strong><span id="peel-model-display">未配置</span></div>
     </div>
     <div class="stage-card">
       <div class="stage-head"><span class="stage-num">3</span><span class="stage-label">Skill Engine</span></div>
-      <label class="mt-sm">Provider</label>
+      <label class="mt-sm" for="skill-provider">Provider</label>
       <select id="skill-provider"></select>
       <div class="stage-model"><strong>当前模型</strong><span id="skill-model-display">未配置</span></div>
     </div>
@@ -174,31 +174,31 @@
     <div class="form-error" id="new-provider-error"></div>
     <div class="row">
       <div>
-        <label>名称（小写字母/数字/连字符）</label>
+        <label for="new-provider-name">名称（小写字母/数字/连字符）</label>
         <input type="text" id="new-provider-name" placeholder="my-provider">
       </div>
       <div>
-        <label>API Key 环境变量名</label>
+        <label for="new-provider-env">API Key 环境变量名</label>
         <input type="text" id="new-provider-env" placeholder="MYPROVIDER_API_KEY">
       </div>
     </div>
     <div class="row mt-sm">
       <div>
-        <label>base_url（OpenAI 兼容地址）</label>
+        <label for="new-provider-base-url">base_url（OpenAI 兼容地址）</label>
         <input type="text" id="new-provider-base-url" placeholder="https://api.example.com/v1" style="max-width:100%">
       </div>
     </div>
     <div class="row mt-sm">
       <div>
-        <label>Chunking 模型（可选）</label>
+        <label for="new-provider-chunking">Chunking 模型（可选）</label>
         <input type="text" id="new-provider-chunking" placeholder="稍后可用「获取模型列表」填入">
       </div>
       <div>
-        <label>Peeling 模型（可选）</label>
+        <label for="new-provider-peeling">Peeling 模型（可选）</label>
         <input type="text" id="new-provider-peeling" placeholder="稍后可用「获取模型列表」填入">
       </div>
       <div>
-        <label>Skill Engine 模型（可选）</label>
+        <label for="new-provider-skill">Skill Engine 模型（可选）</label>
         <input type="text" id="new-provider-skill" placeholder="稍后可用「获取模型列表」填入">
       </div>
     </div>
@@ -216,19 +216,19 @@
   <div class="card">
     <div class="row">
       <div>
-        <label>页数上限</label>
+        <label for="pdf-page-limit">页数上限</label>
         <input type="number" id="pdf-page-limit" min="1">
       </div>
       <div>
-        <label>分块合并阈值（字符）</label>
+        <label for="pdf-merge-threshold">分块合并阈值（字符）</label>
         <input type="number" id="pdf-merge-threshold" min="0">
       </div>
       <div>
-        <label>分块最小阈值（字符）</label>
+        <label for="pdf-min-threshold">分块最小阈值（字符）</label>
         <input type="number" id="pdf-min-threshold" min="0">
       </div>
       <div>
-        <label>请求间隔（秒）</label>
+        <label for="request-interval">请求间隔（秒）</label>
         <input type="number" id="request-interval" step="0.5" min="0">
       </div>
     </div>
@@ -248,8 +248,8 @@
   <p class="subtitle" style="margin-top:0">配置 MinerU 文档解析服务。本地模式指向自部署实例（仍经代理转发）；远程模式使用云端 API。</p>
 
   <div class="card">
-    <label>API 模式</label>
-    <div class="toggle-row" style="margin-bottom:var(--space-md)">
+    <label id="mu-mode-label">API 模式</label>
+    <div class="toggle-row" role="group" aria-labelledby="mu-mode-label" style="margin-bottom:var(--space-md)">
       <button class="toggle-btn active" id="mode-local">本地模式</button>
       <button class="toggle-btn" id="mode-remote">远程模式</button>
     </div>
@@ -258,11 +258,11 @@
     <div class="mineru-sub active" id="mineru-local">
       <div class="row">
         <div>
-          <label>服务地址</label>
+          <label for="mu-local-url">服务地址</label>
           <input type="text" id="mu-local-url" placeholder="http://localhost:7860">
         </div>
         <div>
-          <label>解析引擎</label>
+          <label for="mu-local-backend">解析引擎</label>
           <select id="mu-local-backend">
             <option value="vlm-auto-engine">VLM Auto</option>
             <option value="hybrid-auto-engine">Hybrid Auto</option>
@@ -272,7 +272,7 @@
       </div>
       <div class="row mt-sm">
         <div>
-          <label>解析方法</label>
+          <label for="mu-local-parse">解析方法</label>
           <select id="mu-local-parse">
             <option value="auto">自动</option>
             <option value="ocr">OCR</option>
@@ -280,7 +280,7 @@
           </select>
         </div>
         <div>
-          <label>语言</label>
+          <label for="mu-language">语言</label>
           <select id="mu-language">
             <option value="ch">中文</option>
             <option value="en">英文</option>
@@ -292,12 +292,12 @@
       </div>
       <div class="row mt-sm">
         <div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <label for="mu-local-formula" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="mu-local-formula" checked> 识别公式
           </label>
         </div>
         <div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <label for="mu-local-table" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="mu-local-table" checked> 识别表格
           </label>
         </div>
@@ -309,25 +309,25 @@
       <div class="key-row" style="margin-bottom:var(--space-md)">
         <strong>MINERU_API_KEY</strong>
         <span class="key-badge key-missing" id="mu-key-badge"><i class="ph ph-x"></i>未设置</span>
-        <input type="password" id="mu-api-key" placeholder="MINERU_API_KEY" style="max-width:240px">
+        <input type="password" id="mu-api-key" aria-label="MINERU_API_KEY" placeholder="MINERU_API_KEY" style="max-width:240px">
         <button class="btn btn-sm btn-primary" id="btn-set-mu-key">设置</button>
       </div>
       <div class="row">
         <div>
-          <label>模型版本</label>
+          <label for="mu-remote-model">模型版本</label>
           <select id="mu-remote-model">
             <option value="vlm">VLM（推荐）</option>
             <option value="pipeline">Pipeline</option>
           </select>
         </div>
         <div>
-          <label>页码范围（可选）</label>
+          <label for="mu-remote-pages">页码范围（可选）</label>
           <input type="text" id="mu-remote-pages" placeholder="如 1-10,15-20">
         </div>
       </div>
       <div class="row mt-sm">
         <div>
-          <label>语言</label>
+          <label for="mu-language-remote">语言</label>
           <select id="mu-language-remote">
             <option value="ch">中文</option>
             <option value="en">英文</option>
@@ -340,17 +340,17 @@
       </div>
       <div class="row mt-sm">
         <div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <label for="mu-remote-ocr" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="mu-remote-ocr"> 启用 OCR
           </label>
         </div>
         <div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <label for="mu-remote-formula" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="mu-remote-formula" checked> 识别公式
           </label>
         </div>
         <div>
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <label for="mu-remote-table" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="mu-remote-table" checked> 识别表格
           </label>
         </div>
@@ -358,8 +358,9 @@
     </div>
   </div>
 
-  <div class="mt-lg">
-    <button class="btn btn-primary" id="btn-save-config">保存配置</button>
+  <div class="config-save-bar" id="config-save-bar" aria-live="polite">
+    <span class="config-dirty-state"><span class="dirty-dot"></span><span id="config-dirty-state">配置已同步</span></span>
+    <button class="btn btn-primary btn-sm" id="btn-save-config-sticky" type="button"><i class="ph ph-floppy-disk"></i>保存配置</button>
   </div>
 </div>
 
@@ -388,31 +389,27 @@
 
     <div class="file-input-zone" id="dropzone" role="button" tabindex="0" aria-label="选择或拖拽上传 PDF / Markdown 文件">
       <div class="zone-icon"><i class="ph ph-upload-simple"></i></div>
-      <div class="zone-text">拖拽 PDF / Markdown 文件到此处，或点击选择</div>
-      <div class="zone-hint">支持 .pdf / .md 格式，PDF 单文件最大 200MB（文件不离开浏览器）</div>
-      <input type="file" id="upload-input" accept=".pdf,.md" style="display:none">
+      <div class="zone-text">拖拽一个或多个 PDF 到此处，或点击选择追加</div>
+      <div class="zone-hint">多文件仅支持 .pdf（单文件 ≤200MB）；单文件仍支持 .pdf / .md · 文件不离开浏览器</div>
+      <input type="file" id="upload-input" accept=".pdf,.md,.markdown" multiple style="display:none">
     </div>
     <div class="upload-error-card" id="upload-error" style="display:none">
       <div class="upload-error-title" id="upload-error-title"><i class="ph ph-warning"></i><span id="upload-error-text"></span></div>
       <div class="upload-error-advice" id="upload-error-advice"></div>
     </div>
 
-    <div id="selected-file" style="display:none">
-      <i class="ph ph-file"></i>
-      <span id="selected-file-name" style="font-weight:600"></span>
-      <span id="selected-file-size"></span>
-    </div>
+    <div id="input-bundle" class="pdf-bundle" style="display:none"></div>
 
-    <div class="row mt-md">
-      <div>
-        <label>输入模式</label>
+    <div class="run-params-grid mt-md">
+      <div class="run-param-mode">
+        <label for="input-mode">输入模式</label>
         <select id="input-mode">
           <option value="pdf">PDF（MinerU 解析）</option>
           <option value="markdown">Markdown（跳过解析）</option>
         </select>
       </div>
-      <div>
-        <label>运行方式</label>
+      <div class="run-param-restart">
+        <label for="restart-mode">运行方式</label>
         <select id="restart-mode">
           <option value="continue">继续运行（断点续跑）</option>
           <option value="from-pdf">从 PDF 解析重跑</option>
@@ -420,11 +417,11 @@
           <option value="from-tree">从 Peeling 重跑（复用已完成分块）</option>
           <option value="restart">全部清空重跑</option>
         </select>
-        <div class="field-hint">Chunking 与 Peeling 是两个独立阶段，Peeling 会按 chunk 缓存进度。</div>
+        <div class="field-hint">Chunking 与 Peeling 为独立阶段；Peeling 按子树缓存。</div>
       </div>
-      <div>
-        <label>输出名称（可选）</label>
-        <input type="text" id="output-name" placeholder="自动从文件名生成" maxlength="64" autocomplete="off" spellcheck="false">
+      <div class="run-param-name">
+        <label for="output-name">输出名称（可选）</label>
+        <input type="text" id="output-name" placeholder="自动从文件名生成（多 PDF 建议填合集名）" maxlength="64" autocomplete="off" spellcheck="false">
         <div class="field-hint" id="output-name-hint">命名规范：仅小写字母、数字和中划线（-），≤64 字符，不能以 - 开头/结尾或连续 --。该名称将作为 SKILL.md 的 name 字段。</div>
       </div>
     </div>
@@ -511,29 +508,42 @@
   <p class="subtitle">浏览浏览器 OPFS 中的任务输出，点击文件名预览内容，可下载整包 zip、按技能名打包的 Skill zip，或删除任务。</p>
 
   <div class="outputs-header">
-    <div class="btn-bar">
-      <select class="job-select" id="job-select"><option value="">选择任务…</option></select>
-      <button class="btn btn-ghost btn-sm" id="btn-resume-job" disabled><i class="ph ph-play"></i>继续任务</button>
-      <button class="btn btn-primary btn-sm" id="btn-download-skill-zip"><i class="ph ph-package"></i>下载 Skill zip</button>
-      <button class="btn btn-secondary btn-sm" id="btn-download-zip"><i class="ph ph-download-simple"></i>下载整包 zip</button>
-      <button class="btn btn-danger btn-sm" id="btn-delete-job"><i class="ph ph-trash"></i>删除任务</button>
+    <div class="btn-bar outputs-primary-group">
+      <select class="job-select" id="job-select" aria-label="选择任务"><option value="">选择任务…</option></select>
+      <button class="btn btn-primary btn-sm" id="btn-download-skill-zip" title="下载仅含 SKILL.md 与 references/ 的可安装技能包"><i class="ph ph-package"></i>下载 Skill zip</button>
+      <button class="btn btn-secondary btn-sm" id="btn-download-zip" title="下载任务完整输出（不含 merged.pdf）"><i class="ph ph-download-simple"></i>整包 zip</button>
+      <button class="btn btn-secondary btn-sm" id="btn-download-merged-pdf" title="下载多 PDF 任务生成的合并 PDF"><i class="ph ph-file-pdf"></i>下载合并 PDF</button>
+      <button class="btn btn-ghost btn-sm" id="btn-resume-job" disabled title="从该任务的 checkpoint 继续运行"><i class="ph ph-play"></i>继续任务</button>
     </div>
     <div class="outputs-right">
       <span class="storage-usage" id="storage-usage"></span>
-      <button class="btn btn-ghost btn-sm" id="btn-refresh-outputs"><i class="ph ph-arrows-clockwise"></i>刷新</button>
+      <button class="btn btn-ghost btn-sm" id="btn-refresh-outputs" title="刷新任务列表与存储信息"><i class="ph ph-arrows-clockwise"></i>刷新</button>
+      <button class="btn btn-danger btn-sm" id="btn-delete-job" title="删除当前任务及其全部输出"><i class="ph ph-trash"></i>删除</button>
     </div>
   </div>
 
-  <div class="card">
-    <div class="tree" id="output-tree">
-      <div class="outputs-empty">
-        <div class="empty-icon"><i class="ph ph-folder-open"></i></div>
-        <div class="empty-title">暂无输出</div>
-        <div class="empty-desc">运行 Pipeline 后，输出文件将显示在这里</div>
+  <div class="outputs-workspace">
+    <div class="card outputs-tree-card">
+      <div class="tree" id="output-tree" role="tree" aria-label="输出文件树">
+        <div class="outputs-empty">
+          <div class="empty-icon"><i class="ph ph-folder-open"></i></div>
+          <div class="empty-title">暂无输出</div>
+          <div class="empty-desc">运行 Pipeline 后，输出文件将显示在这里</div>
+        </div>
       </div>
     </div>
+    <div class="file-viewer" id="file-viewer" style="display:none">
+      <div class="viewer-head">
+        <span class="viewer-path" id="viewer-path"></span>
+        <div class="viewer-actions">
+          <span class="viewer-meta" id="viewer-meta"></span>
+          <button class="btn btn-ghost btn-sm" id="btn-viewer-copy" type="button"><i class="ph ph-copy"></i>复制</button>
+          <button class="btn btn-ghost btn-sm" id="btn-viewer-close" type="button" aria-label="关闭预览"><i class="ph ph-x"></i></button>
+        </div>
+      </div>
+      <div class="viewer-body" id="viewer-body"></div>
+    </div>
   </div>
-  <div class="file-viewer" id="file-viewer"></div>
 </div>
 
 <!-- ── Disk → OPFS import ────────────────────────────────────────── -->

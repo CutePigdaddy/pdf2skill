@@ -2,6 +2,7 @@ import type {
   InputIdentity,
   JobMeta,
   JobSummary,
+  MergedPdfResult,
   OutputFile,
   OutputTreeNode,
   Pdf2SkillConfig,
@@ -18,8 +19,9 @@ import { defaultConfig, loadStoredConfig, mergeConfig, saveStoredConfig } from '
 import { SKILL_NAME_RULES, validateSkillName } from './naming';
 import type { LlmTransport } from './stages/llmTransport';
 import type { LlmStage } from './llm/llmClient';
-import { runPipeline } from './pipeline';
-import { assertInputIdentity, inspectInput } from './input/identity';
+import { runPipeline, type MineruProcessor, type PipelineSourceInput } from './pipeline';
+import type { MinerUProgress } from './mineru/clients';
+import { assertInputIdentity, inspectBundleInput, inspectInput } from './input/identity';
 import { exportJobZip, exportSkillZipBundle } from './export/zip';
 import {
   ensureDir,
@@ -58,11 +60,27 @@ function truncateCompletedStages(
 ): void {
   if (restart) {
     meta.completedStages = [];
+    delete meta.mergedPdfError;
     return;
   }
   if (!fromStage) return;
+  if (fromStage === 'pdf_conversion') {
+    delete meta.mergedPdfError;
+  }
   const keep = new Set<StageName>(STAGE_SEQUENCE.slice(0, STAGE_SEQUENCE.indexOf(fromStage)));
   meta.completedStages = meta.completedStages.filter((s) => keep.has(s));
+}
+
+interface ExecuteParams {
+  jobRoot: FileSystemDirectoryHandle;
+  input: RunInput;
+  options: RunOptions;
+  signal: AbortSignal;
+  meta: JobMeta;
+  bytes?: Uint8Array;
+  identity?: InputIdentity;
+  sources?: PipelineSourceInput[];
+  pipelineFilename?: string;
 }
 
 export interface Pdf2SkillOptions {
@@ -72,6 +90,8 @@ export interface Pdf2SkillOptions {
   storageRoot?: FileSystemDirectoryHandle;
   /** LLM transport factory override (tests inject a mock). */
   createLlm?: (stage: LlmStage) => LlmTransport;
+  /** MinerU factory override (tests inject a mock). */
+  createMineru?: (onProgress: (p: MinerUProgress) => void) => MineruProcessor;
 }
 
 export interface ImportJobOptions {
@@ -91,6 +111,7 @@ export class Pdf2Skill {
   private readonly emitter = new Emitter();
   private readonly storageRoot?: FileSystemDirectoryHandle;
   private readonly createLlm?: (stage: LlmStage) => LlmTransport;
+  private readonly createMineru?: (onProgress: (p: MinerUProgress) => void) => MineruProcessor;
   private abortController: AbortController | null = null;
   private runningJobId: string | null = null;
 
@@ -100,6 +121,7 @@ export class Pdf2Skill {
       : (loadStoredConfig() ?? defaultConfig());
     this.storageRoot = opts.storageRoot;
     this.createLlm = opts.createLlm;
+    this.createMineru = opts.createMineru;
   }
 
   // ── configuration ───────────────────────────────────────────────────
@@ -192,6 +214,9 @@ export class Pdf2Skill {
         typeof data.inputName === 'string' && data.inputName ? data.inputName : jobRoot.name,
       completedStages: stages,
       updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : 0,
+      ...(typeof data.mergedPdfError === 'string' && data.mergedPdfError
+        ? { mergedPdfError: data.mergedPdfError }
+        : {}),
     };
   }
 
@@ -224,6 +249,7 @@ export class Pdf2Skill {
       ...meta,
       completedStages: STAGE_SEQUENCE.filter((s) => completed.has(s)),
       resumable: checkpoint.isStageCompleted('pdf_conversion') && mdExists,
+      hasMergedPdf: await fileExists(dir, 'merged.pdf'),
     };
   }
 
@@ -309,6 +335,22 @@ export class Pdf2Skill {
       }
     }
 
+    if (input.kind === 'pdf-bundle') {
+      if (input.files.length === 0) {
+        throw new Pdf2SkillError(
+          'INPUT_INVALID',
+          '请至少选择 1 份 PDF 文件',
+          '拖拽或点击选择 PDF 文件后再运行',
+        );
+      }
+      if (input.files.length === 1) {
+        return this.run(
+          { kind: 'pdf', file: input.files[0].file, name: input.files[0].name },
+          options,
+        );
+      }
+    }
+
     const jobId = outputName ?? Pdf2Skill.jobIdFor(input.name);
     const controller = new AbortController();
     const externalSignal = options.signal;
@@ -323,8 +365,29 @@ export class Pdf2Skill {
         }
       }
 
-      const bytes = new Uint8Array(await input.file.arrayBuffer());
-      const identity = await inspectInput(input.kind, input.name, bytes);
+      let bytes: Uint8Array | undefined;
+      let sources: PipelineSourceInput[] | undefined;
+      let identity: InputIdentity;
+      let displayInputName: string;
+      let pipelineFilename: string;
+
+      if (input.kind === 'pdf-bundle') {
+        sources = [];
+        for (const item of input.files) {
+          sources.push({
+            name: item.name,
+            bytes: new Uint8Array(await item.file.arrayBuffer()),
+          });
+        }
+        pipelineFilename = input.name || sources[0].name;
+        identity = await inspectBundleInput(pipelineFilename, sources);
+        displayInputName = `${sources[0].name} 等 ${sources.length} 个 PDF`;
+      } else {
+        bytes = new Uint8Array(await input.file.arrayBuffer());
+        pipelineFilename = input.name;
+        identity = await inspectInput(input.kind, input.name, bytes);
+        displayInputName = input.name;
+      }
 
       const jobs = await this.jobsDir();
       const existingJob = await getDir(jobs, jobId);
@@ -333,7 +396,7 @@ export class Pdf2Skill {
       // Preserve the existing job's stage history; only stamp the input name.
       const meta: JobMeta = (await this.readJobMeta(jobRoot).catch(() => null)) ?? {
         jobId,
-        inputName: input.name,
+        inputName: displayInputName,
         completedStages: [],
         updatedAt: 0,
       };
@@ -345,21 +408,23 @@ export class Pdf2Skill {
         hasExistingWork: !!existingJob || checkpoint.hasProgress(),
       });
 
-      meta.inputName = input.name;
+      meta.inputName = displayInputName;
       truncateCompletedStages(meta, options.fromStage, !!options.restart);
       meta.updatedAt = Date.now();
       await this.writeJobMeta(jobRoot, meta);
 
       this.runningJobId = jobId;
-      const result = await this.execute(
+      const result = await this.execute({
         jobRoot,
         input,
-        { ...options, outputName },
-        controller.signal,
+        options: { ...options, outputName },
+        signal: controller.signal,
         meta,
         bytes,
         identity,
-      );
+        sources,
+        pipelineFilename,
+      });
       return { jobId, ...result };
     } finally {
       externalSignal?.removeEventListener('abort', forwardAbort);
@@ -401,7 +466,8 @@ export class Pdf2Skill {
       '';
     let input: RunInput;
     if (checkpoint.isStageCompleted('pdf_conversion') && mdFile && (await fileExists(jobRoot, mdFile))) {
-      input = { kind: 'pdf', file: new Blob(), name: meta.inputName };
+      const firstSourceName = checkpoint.getInputIdentity()?.sources?.[0]?.name;
+      input = { kind: 'pdf', file: new Blob(), name: firstSourceName ?? meta.inputName };
     } else {
       throw new Pdf2SkillError(
         'JOB_MISSING_INPUT',
@@ -415,47 +481,55 @@ export class Pdf2Skill {
     await this.writeJobMeta(jobRoot, meta);
 
     const controller = new AbortController();
+    const externalSignal = options.signal;
+    const forwardAbort = () => controller.abort();
     this.abortController = controller;
-    if (options.signal) {
-      options.signal.addEventListener('abort', () => controller.abort(), { once: true });
-    }
     this.runningJobId = jobId;
     try {
-      const result = await this.execute(
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener('abort', forwardAbort, { once: true });
+        }
+      }
+      const result = await this.execute({
         jobRoot,
         input,
-        { fromStage: options.fromStage },
-        controller.signal,
+        options: { fromStage: options.fromStage },
+        signal: controller.signal,
         meta,
-      );
+      });
       return { jobId, ...result };
     } finally {
+      externalSignal?.removeEventListener('abort', forwardAbort);
       this.abortController = null;
       this.runningJobId = null;
     }
   }
 
-  private async execute(
-    jobRoot: FileSystemDirectoryHandle,
-    input: RunInput,
-    options: RunOptions,
-    signal: AbortSignal,
-    meta: JobMeta,
-    bytes?: Uint8Array,
-    identity?: InputIdentity,
-  ): Promise<Omit<RunResult, 'jobId'>> {
+  private async execute(params: ExecuteParams): Promise<Omit<RunResult, 'jobId'>> {
+    const { jobRoot, input, options, signal, meta, bytes, identity, sources, pipelineFilename } =
+      params;
     const { config } = this;
     try {
       const result = await runPipeline({
         jobRoot,
         config,
-        input: { kind: input.kind, bytes, filename: input.name, identity },
+        input: {
+          kind: input.kind,
+          bytes,
+          sources,
+          filename: pipelineFilename ?? input.name,
+          identity,
+        },
         outputName: options.outputName,
         fromStage: options.fromStage,
         restart: options.restart,
         signal,
         emitter: this.emitter,
         createLlm: this.createLlm,
+        createMineru: this.createMineru,
       });
       const stages: import('./types').StageName[] = [
         'pdf_conversion',
@@ -464,6 +538,11 @@ export class Pdf2Skill {
         'skill_generation',
       ];
       meta.completedStages = stages;
+      if (result.hasMergedPdf) {
+        delete meta.mergedPdfError;
+      } else if (result.mergedPdfError) {
+        meta.mergedPdfError = result.mergedPdfError;
+      }
       meta.updatedAt = Date.now();
       await this.writeJobMeta(jobRoot, meta);
       const full: RunResult = { jobId: meta.jobId, ...result };
@@ -562,6 +641,20 @@ export class Pdf2Skill {
   async exportSkillZip(jobId: string): Promise<SkillZipResult> {
     const jobRoot = await this.jobRoot(jobId);
     return exportSkillZipBundle(jobRoot, jobId);
+  }
+
+  /** Download the standalone `merged.pdf` artifact for a multi-PDF job. */
+  async exportMergedPdf(jobId: string): Promise<MergedPdfResult> {
+    const jobRoot = await this.jobRoot(jobId);
+    if (!(await fileExists(jobRoot, 'merged.pdf'))) {
+      throw new Pdf2SkillError(
+        'MERGED_PDF_NOT_FOUND',
+        '该任务没有可下载的合并 PDF',
+        '仅多 PDF 任务会尝试生成 merged.pdf；若合并失败，请查看运行日志警告',
+      );
+    }
+    const blob = await readBlob(jobRoot, 'merged.pdf');
+    return { blob, filename: `${jobId}-merged.pdf` };
   }
 
   /** Best-effort storage usage estimate (null when unsupported). */

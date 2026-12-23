@@ -7,19 +7,45 @@ import { LlmClient } from './llm/llmClient';
 import { LlmChunker, type BaseChunk } from './stages/llmChunker';
 import { TreeMerger, ChunkNode } from './stages/treeMerger';
 import { SkillEngine } from './stages/skillEngine';
-import { RemoteMinerUClient, LocalMinerUClient } from './mineru/clients';
+import { RemoteMinerUClient, LocalMinerUClient, type MinerUProgress } from './mineru/clients';
+import {
+  combineBundleMarkdown,
+  copyImagesWithCollisionHandling,
+  rewriteImageRefs,
+} from './mineru/bundleUtils';
 import { CheckpointManager } from './storage/checkpoint';
 import { validatePdfFull, sanitizeFilename } from './pdf/validator';
-import { assertInputIdentity, inspectInput, sameInputIdentity } from './input/identity';
+import { mergePdfBytes } from './pdf/merger';
+import {
+  assertInputIdentity,
+  inspectBundleInput,
+  inspectInput,
+  sameInputIdentity,
+} from './input/identity';
 import { dirExists, ensureDir, fileExists, getDir, listDir, readText, removeEntry, writeBytes, writeText } from './storage/opfs';
 
+export interface PipelineSourceInput {
+  bytes: Uint8Array;
+  name: string;
+}
+
 export interface PipelineInput {
-  kind: 'pdf' | 'markdown';
-  /** Raw input bytes. Required unless Stage 1 is already checkpointed. */
+  kind: 'pdf' | 'markdown' | 'pdf-bundle';
+  /** Raw input bytes. Required for single-file runs unless Stage 1 is checkpointed. */
   bytes?: Uint8Array;
+  /** Ordered PDF sources for kind === 'pdf-bundle'. */
+  sources?: PipelineSourceInput[];
   filename: string;
   /** Pre-validated identity from the facade (avoids rehashing/revalidating). */
   identity?: InputIdentity;
+}
+
+export interface MineruProcessor {
+  process(
+    pdfBytes: Uint8Array,
+    filename: string,
+    jobRoot: FileSystemDirectoryHandle,
+  ): Promise<string>;
 }
 
 export interface RunPipelineOptions {
@@ -33,6 +59,8 @@ export interface RunPipelineOptions {
   signal?: AbortSignal;
   /** LLM factory (defaults to real clients through the proxy backend). */
   createLlm?: (stage: LlmStage) => LlmTransport;
+  /** MinerU factory override (tests inject a mock). */
+  createMineru?: (onProgress: (p: MinerUProgress) => void) => MineruProcessor;
   /** Event sink for stage progress and logs. */
   emitter?: Emitter;
 }
@@ -41,6 +69,15 @@ export interface PipelineResult {
   skillName: string;
   skillMd: string;
   referenceCount: number;
+  hasMergedPdf?: boolean;
+  mergedPdfError?: string;
+}
+
+interface CompletedSourceRecord {
+  index: number;
+  name: string;
+  sha256: string;
+  md_file: string;
 }
 
 const PEEL_CACHE_DIR = 'peeling_cache';
@@ -79,6 +116,18 @@ async function clearStage1Artifacts(
     await removeEntry(jobRoot, 'full.md');
     removed.push('full.md');
   }
+  if (await fileExists(jobRoot, 'merged.pdf')) {
+    await removeEntry(jobRoot, 'merged.pdf');
+    removed.push('merged.pdf');
+  }
+  if (await dirExists(jobRoot, 'sources')) {
+    await removeEntry(jobRoot, 'sources');
+    removed.push('sources/');
+  }
+  if (await dirExists(jobRoot, 'images')) {
+    await removeEntry(jobRoot, 'images');
+    removed.push('images/');
+  }
   if (await dirExists(jobRoot, 'splits')) {
     await removeEntry(jobRoot, 'splits');
     removed.push('splits/');
@@ -106,10 +155,11 @@ async function clearPeelCache(
 }
 
 async function hasPipelineArtifacts(jobRoot: FileSystemDirectoryHandle): Promise<boolean> {
-  for (const name of ['.checkpoint.json', 'full.md', 'input.md']) {
+  for (const name of ['.checkpoint.json', 'full.md', 'input.md', 'merged.pdf']) {
     if (await fileExists(jobRoot, name)) return true;
   }
   for (const name of [
+    'sources',
     'full_chunks_original',
     'full_chunks',
     'generated_skills',
@@ -160,9 +210,14 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
 
   const incomingIdentity =
     input.identity ??
-    (input.bytes !== undefined
-      ? await inspectInput(input.kind, input.filename, input.bytes)
-      : undefined);
+    (input.kind === 'pdf-bundle' && input.sources
+      ? await inspectBundleInput(
+          input.filename,
+          input.sources.map((s) => ({ name: s.name, bytes: s.bytes })),
+        )
+      : input.bytes !== undefined && input.kind !== 'pdf-bundle'
+        ? await inspectInput(input.kind, input.filename, input.bytes)
+        : undefined);
   if (incomingIdentity) {
     assertInputIdentity(checkpoint.getInputIdentity(), incomingIdentity, {
       restart: !!opts.restart,
@@ -208,6 +263,19 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
 
   // ── Stage 1: PDF → Markdown ────────────────────────────────────────
   let mdFile = 'full.md';
+  let mergedPdfError: string | undefined;
+  let hasMergedPdf = await fileExists(jobRoot, 'merged.pdf');
+
+  const createMineruClient = (
+    onProgress: (p: MinerUProgress) => void,
+  ): MineruProcessor => {
+    if (opts.createMineru) return opts.createMineru(onProgress);
+    const mineruOpts = { signal: opts.signal, onProgress };
+    return config.mineru.api_mode === 'local'
+      ? new LocalMinerUClient(config, mineruOpts)
+      : new RemoteMinerUClient(config, mineruOpts);
+  };
+
   if (!checkpoint.isStageCompleted('pdf_conversion')) {
     stage('mineru', 'active');
     if (input.kind === 'markdown') {
@@ -216,6 +284,200 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
       }
       await checkpoint.markStageCompleted('pdf_conversion', { md_file: 'input.md' });
       mdFile = 'input.md';
+    } else if (input.kind === 'pdf-bundle') {
+      const sources = input.sources ?? [];
+      if (sources.length < 2) {
+        throw new Pdf2SkillError(
+          'INPUT_INVALID',
+          '缺少多 PDF 输入文件且 Stage 1 未完成',
+          '请重新选择至少 2 份 PDF 文件后运行',
+          'mineru',
+        );
+      }
+
+      // Generate merged.pdf as an independent downloadable artifact (ADR 0001).
+      // Any failure here is non-fatal and must never block Skill generation.
+      if (!hasMergedPdf) {
+        try {
+          log('info', `正在独立生成合并 PDF（共 ${sources.length} 份）…`);
+          const mergedBytes = await mergePdfBytes(
+            sources.map((s) => ({ name: s.name, bytes: s.bytes })),
+          );
+          await writeBytes(jobRoot, 'merged.pdf', mergedBytes);
+          hasMergedPdf = true;
+          log(
+            'info',
+            `merged.pdf 已生成（${(mergedBytes.byteLength / 1024 / 1024).toFixed(1)} MB）`,
+          );
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          mergedPdfError = msg;
+          log('warn', `合并 PDF 生成失败，但不影响 Skill 生成：${msg}`);
+        }
+      }
+
+      const sourceIdentities = incomingIdentity?.sources ?? [];
+      const existingStageData =
+        (checkpoint.getStageData('pdf_conversion') as {
+          completed_sources?: CompletedSourceRecord[];
+        }) ?? {};
+      const completedMap = new Map<number, CompletedSourceRecord>();
+      for (const rec of existingStageData.completed_sources ?? []) {
+        completedMap.set(rec.index, rec);
+      }
+      const sortedCompletedSources = () =>
+        Array.from(completedMap.values()).sort((a, b) => a.index - b.index);
+
+      const sourcesRoot = await ensureDir(jobRoot, 'sources');
+      const sharedImagesDir = await ensureDir(jobRoot, 'images');
+      const assembledMap = new Map<number, { name: string; markdown: string }>();
+
+      interface PendingSource {
+        index: number;
+        name: string;
+        safeName: string;
+        bytes: Uint8Array;
+        sourceDir: FileSystemDirectoryHandle;
+        prefix: string;
+        sourceRelMd: string;
+        sha256: string;
+      }
+      const pendingSources: PendingSource[] = [];
+
+      for (let i = 0; i < sources.length; i++) {
+        if (opts.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const src = sources[i];
+        const prefix = String(i + 1).padStart(2, '0');
+        const safeName = sanitizeFilename(src.name);
+        const safeStem = safeName.replace(/\.pdf$/i, '').slice(0, 48) || `source_${prefix}`;
+        const sourceDirName = `${prefix}_${safeStem}`;
+        const sourceRelMd = `sources/${sourceDirName}/full.md`;
+        const srcSha = sourceIdentities[i]?.sha256 ?? '';
+
+        const prev = completedMap.get(i);
+        const sourceDir = await ensureDir(sourcesRoot, sourceDirName);
+        if (
+          prev &&
+          prev.name === src.name &&
+          prev.sha256 === srcSha &&
+          prev.md_file === sourceRelMd &&
+          (await fileExists(sourceDir, 'full.md'))
+        ) {
+          log('info', `[${i + 1}/${sources.length}] 复用已解析结果：${src.name}`);
+          const savedMd = await readText(sourceDir, 'full.md');
+          assembledMap.set(i, { name: src.name, markdown: savedMd });
+          stage('mineru', 'active', {
+            percent: Math.trunc(((i + 1) / sources.length) * 100),
+            detail: `${i + 1}/${sources.length} · ${src.name}（复用）`,
+          });
+          continue;
+        }
+        pendingSources.push({
+          index: i,
+          name: src.name,
+          safeName,
+          bytes: src.bytes,
+          sourceDir,
+          prefix,
+          sourceRelMd,
+          sha256: srcSha,
+        });
+      }
+
+      const recordCompletedSource = async (meta: PendingSource, md: string) => {
+        const rec: CompletedSourceRecord = {
+          index: meta.index,
+          name: meta.name,
+          sha256: meta.sha256,
+          md_file: meta.sourceRelMd,
+        };
+        completedMap.set(meta.index, rec);
+        // Save per-source progress without marking pdf_conversion complete yet.
+        await checkpoint.setStageData('pdf_conversion', {
+          completed_sources: sortedCompletedSources(),
+        });
+        assembledMap.set(meta.index, { name: meta.name, markdown: md });
+        log('info', `[${meta.index + 1}/${sources.length}] 解析完成：${meta.name}`);
+      };
+
+      if (pendingSources.length > 0) {
+        if (config.mineru.api_mode !== 'local' && !opts.createMineru) {
+          log('info', `批量提交 MinerU 解析：共 ${pendingSources.length} 份 PDF`, 'stage');
+          const pendingByIndex = new Map(pendingSources.map((s) => [s.index, s]));
+          const batchClient = new RemoteMinerUClient(config, {
+            signal: opts.signal,
+            onProgress: (p) => {
+              stage('mineru', 'active', {
+                percent: p.pct,
+                detail: p.total > 0 ? `${p.phase} (${p.extracted}/${p.total}页)` : p.phase,
+              });
+              logProgress('MinerU 批量', p.extracted, p.total, p.phase);
+            },
+          });
+          await batchClient.processBatchSources(
+            pendingSources.map((s) => ({
+              index: s.index,
+              name: s.safeName,
+              bytes: s.bytes,
+              sourceDir: s.sourceDir,
+              prefix: s.prefix,
+            })),
+            sharedImagesDir,
+            async (sourceIndex, markdown) => {
+              const meta = pendingByIndex.get(sourceIndex);
+              if (meta) await recordCompletedSource(meta, markdown);
+            },
+          );
+        } else {
+          for (const pending of pendingSources) {
+            if (opts.signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            const { index: i } = pending;
+            log('info', `[${i + 1}/${sources.length}] MinerU 解析：${pending.name}`, 'stage');
+            const client = createMineruClient((p) => {
+              const overall = Math.trunc(((i + p.pct / 100) / sources.length) * 100);
+              stage('mineru', 'active', {
+                percent: overall,
+                detail: `${i + 1}/${sources.length} · ${pending.name} · ${p.phase} ${p.extracted}/${p.total}页`,
+              });
+              logProgress(`MinerU [${i + 1}/${sources.length}]`, p.extracted, p.total, p.phase);
+            });
+            let md = await client.process(pending.bytes, pending.safeName, pending.sourceDir);
+
+            // Copy images into shared jobRoot/images/ and rewrite only colliding names.
+            const srcImgDir = await getDir(pending.sourceDir, 'images');
+            if (srcImgDir) {
+              const renames = await copyImagesWithCollisionHandling(
+                srcImgDir,
+                sharedImagesDir,
+                pending.prefix,
+              );
+              if (renames.size > 0) {
+                md = rewriteImageRefs(md, renames);
+                log(
+                  'info',
+                  `[${i + 1}/${sources.length}] 已为 ${renames.size} 个同名图片添加前缀 ${pending.prefix}_ 并更新引用`,
+                  'detail',
+                );
+              }
+            }
+
+            await writeText(pending.sourceDir, 'full.md', md);
+            await recordCompletedSource(pending, md);
+          }
+        }
+      }
+
+      const assembled = sources.map((s, i) => assembledMap.get(i) ?? { name: s.name, markdown: '' });
+      const combinedMd = combineBundleMarkdown(assembled);
+      await writeText(jobRoot, 'full.md', combinedMd);
+      await checkpoint.markStageCompleted('pdf_conversion', {
+        md_file: 'full.md',
+        completed_sources: sortedCompletedSources(),
+      });
     } else {
       if (input.bytes === undefined) {
         throw new Pdf2SkillError(
@@ -240,20 +502,13 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
         log('info', 'Markdown already generated. Skipping conversion.');
       } else {
         const safeName = sanitizeFilename(input.filename);
-        const mineruOpts = {
-          signal: opts.signal,
-          onProgress: (p: { phase: string; pct: number; extracted: number; total: number }) => {
-            stage('mineru', 'active', {
-              percent: p.pct,
-              detail: `${p.phase} ${p.extracted}/${p.total}页`,
-            });
-            logProgress('MinerU', p.extracted, p.total, p.phase);
-          },
-        };
-        const client =
-          config.mineru.api_mode === 'local'
-            ? new LocalMinerUClient(config, mineruOpts)
-            : new RemoteMinerUClient(config, mineruOpts);
+        const client = createMineruClient((p) => {
+          stage('mineru', 'active', {
+            percent: p.pct,
+            detail: `${p.phase} ${p.extracted}/${p.total}页`,
+          });
+          logProgress('MinerU', p.extracted, p.total, p.phase);
+        });
         const md = await client.process(input.bytes, safeName, jobRoot);
         await writeText(jobRoot, 'full.md', md);
       }
@@ -345,7 +600,7 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
   // ── Stage 4: skill generation ──────────────────────────────────────
   stage('skill', 'active');
   log('info', 'Stage 4 · Skill generation', 'stage');
-  const bookTitle = input.filename.replace(/\.[^.]*$/, '');
+  const bookTitle = opts.outputName || input.filename.replace(/\.[^.]*$/, '');
   const skillDir = await ensureDir(jobRoot, 'generated_skills');
   const engine = new SkillEngine(skillDir, createLlm('skill_engine'), {
     jobRoot,
@@ -376,5 +631,7 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
     skillName: nameMatch ? nameMatch[1].trim() : bookTitle,
     skillMd,
     referenceCount,
+    hasMergedPdf,
+    ...(mergedPdfError ? { mergedPdfError } : {}),
   };
 }

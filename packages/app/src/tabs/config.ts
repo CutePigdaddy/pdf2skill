@@ -67,6 +67,14 @@ let keyStatus: Record<string, KeyStatus> = {};
 let envKeyStatus: Record<string, EnvKeyStatus> = {};
 let keyStatusLoaded = false;
 
+function setConfigDirty(dirty: boolean): void {
+  const bar = document.getElementById('config-save-bar');
+  const state = document.getElementById('config-dirty-state');
+  if (!bar || !state) return;
+  bar.classList.toggle('is-dirty', dirty);
+  state.textContent = dirty ? '有未保存的更改' : '配置已同步';
+}
+
 let pdf2skill: Pdf2Skill;
 
 function sdk(): Pdf2Skill {
@@ -141,15 +149,18 @@ function renderProviderRows(): void {
       const badge = keyBadgeHtml(name);
       const modelFields = MODEL_KEYS.map((k) => {
         const effortKey = EFFORT_KEYS[k];
+        const fieldId = `pf-${escapeHtml(name)}-${k}`;
         return (
-          `<div class="pf-field"><label>${escapeHtml(k.replace('_model', ''))} 模型</label>` +
-          `<input type="text" data-field="${k}" list="dl-${escapeHtml(name)}-${k}" value="${escapeHtml(cfg[k] || '')}" placeholder="未配置">` +
+          `<div class="pf-field"><label for="${fieldId}">${escapeHtml(k.replace('_model', ''))} 模型</label>` +
+          `<input id="${fieldId}" type="text" data-field="${k}" list="dl-${escapeHtml(name)}-${k}" value="${escapeHtml(cfg[k] || '')}" placeholder="未配置">` +
           `<datalist id="dl-${escapeHtml(name)}-${k}"></datalist>` +
           `<label class="pf-sub-label" for="eff-${escapeHtml(name)}-${k}">思考强度</label>` +
           `<select id="eff-${escapeHtml(name)}-${k}" data-field="${effortKey}" title="OpenAI Chat Completions reasoning_effort；不同模型支持的档位不同">` +
           `${effortOptionsHtml(cfg[effortKey] || '')}</select></div>`
         );
       }).join('');
+      const baseUrlId = `pf-${escapeHtml(name)}-base-url`;
+      const apiKeyEnvId = `pf-${escapeHtml(name)}-api-key-env`;
       return `
     <div class="provider-row" data-provider="${escapeHtml(name)}">
       <div class="provider-head">
@@ -161,8 +172,8 @@ function renderProviderRows(): void {
         </div>
       </div>
       <div class="provider-fields">
-        <div class="pf-field pf-wide"><label>base_url</label><input type="text" data-field="base_url" value="${escapeHtml(cfg.base_url || '')}" placeholder="https://api.example.com/v1"></div>
-        <div class="pf-field pf-wide"><label>API Key 环境变量名</label><input type="text" data-field="api_key_env" value="${escapeHtml(cfg.api_key_env || '')}" placeholder="EXAMPLE_API_KEY"></div>
+        <div class="pf-field pf-wide"><label for="${baseUrlId}">base_url</label><input id="${baseUrlId}" type="text" data-field="base_url" value="${escapeHtml(cfg.base_url || '')}" placeholder="https://api.example.com/v1"></div>
+        <div class="pf-field pf-wide"><label for="${apiKeyEnvId}">API Key 环境变量名</label><input id="${apiKeyEnvId}" type="text" data-field="api_key_env" value="${escapeHtml(cfg.api_key_env || '')}" placeholder="EXAMPLE_API_KEY"></div>
         <div class="pf-models">${modelFields}</div>
       </div>
       <div class="model-error" id="model-error-${escapeHtml(name)}" style="display:none"></div>
@@ -305,6 +316,7 @@ async function saveNewProvider(): Promise<void> {
   sdk().configure({ providers: cfg.providers });
   hideAddProviderForm();
   await loadConfigUI();
+  setConfigDirty(true);
   showToast('Provider 已添加（点「保存配置」写入服务端）');
 }
 
@@ -331,17 +343,20 @@ async function deleteProvider(name: string): Promise<void> {
   pendingDeletes.add(name);
   sdk().configure({ providers: cfg.providers });
   await loadConfigUI();
+  setConfigDirty(true);
   showToast(`已删除 Provider ${name}（点「保存配置」写入服务端）`);
 }
 
 // ── MinerU mode ───────────────────────────────────────────────────
 
 function setMinerUMode(mode: 'local' | 'remote'): void {
+  const changed = mineruMode !== mode;
   mineruMode = mode;
   $('mode-local').classList.toggle('active', mode === 'local');
   $('mode-remote').classList.toggle('active', mode === 'remote');
   $('mineru-local').classList.toggle('active', mode === 'local');
   $('mineru-remote').classList.toggle('active', mode === 'remote');
+  if (changed) setConfigDirty(true);
 }
 
 // ── Load / save ───────────────────────────────────────────────────
@@ -385,6 +400,7 @@ export async function loadConfigUI(): Promise<void> {
   renderProviderRows();
   // Reflect programmatically-set values on the themed dropdown triggers.
   document.querySelectorAll<HTMLSelectElement>('select').forEach(syncSelect);
+  setConfigDirty(false);
   await loadKeyStatus();
 }
 
@@ -571,16 +587,22 @@ export async function saveConfigUI(): Promise<boolean> {
   // Browser-local persistence stays available when the proxy is offline;
   // server persistence is attempted on every save.
   sdk().configure(cfg);
+  let serverSaved = false;
   try {
     const deletes = [...pendingDeletes].filter((name) => !(name in providers));
     await saveServerConfig(providers, routers, pdf, mineru, deletes);
     deletes.forEach((name) => pendingDeletes.delete(name));
+    serverSaved = true;
     showToast('配置已保存（浏览器 + 服务端）');
   } catch (e) {
     const info = errInfoOf(e);
-    showToast(`已保存到浏览器；服务端写入失败：${info.message}`, 'error');
+    showToast(`已保存至浏览器，服务端未同步：${info.message}`, 'error');
   }
-  await loadConfigUI();
+  if (serverSaved) {
+    await loadConfigUI();
+  } else {
+    setConfigDirty(true);
+  }
   return true;
 }
 
@@ -644,7 +666,6 @@ export function setupConfigTab(sdkInstance: Pdf2Skill): void {
   });
   $('btn-cancel-new-provider').addEventListener('click', hideAddProviderForm);
   $('btn-save-new-provider').addEventListener('click', () => void saveNewProvider());
-  $('btn-save-config').addEventListener('click', () => void saveConfigUI());
   $('btn-import-providers').addEventListener('click', () => void importFromServer());
   $('mode-local').addEventListener('click', () => setMinerUMode('local'));
   $('mode-remote').addEventListener('click', () => setMinerUMode('remote'));
@@ -657,4 +678,20 @@ export function setupConfigTab(sdkInstance: Pdf2Skill): void {
       submitMineruKey();
     }
   });
+  $('btn-save-config-sticky')?.addEventListener('click', () => void saveConfigUI());
+  const configPanel = $('panel-config');
+  const markDirty = (e: Event) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      !target ||
+      target.id === 'mu-api-key' ||
+      target.closest('#apikey-section') ||
+      target.closest('#provider-form')
+    ) {
+      return;
+    }
+    setConfigDirty(true);
+  };
+  configPanel.addEventListener('input', markDirty);
+  configPanel.addEventListener('change', markDirty);
 }

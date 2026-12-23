@@ -70,6 +70,11 @@ export class CheckpointManager {
     await this.save();
   }
 
+  async setStageData(stageName: string, stageData: Record<string, unknown>): Promise<void> {
+    this.state.data[stageName] = stageData;
+    await this.save();
+  }
+
   hasProgress(): boolean {
     return (
       this.state.completed_stages.length > 0 ||
@@ -87,15 +92,31 @@ export class CheckpointManager {
     ) {
       return undefined;
     }
-    return { kind: value.kind, name: value.name, sha256: value.sha256 };
+    const base: InputIdentity = { kind: value.kind, name: value.name, sha256: value.sha256 };
+    if (Array.isArray(value.sources)) {
+      const validSources = value.sources.every(
+        (s) =>
+          typeof s === 'object' &&
+          s !== null &&
+          typeof s.name === 'string' &&
+          typeof s.sha256 === 'string',
+      );
+      if (!validSources) return undefined;
+      base.sources = value.sources.map((s) => ({ name: s.name, sha256: s.sha256 }));
+    }
+    return base;
   }
 
   async setInputIdentity(identity: InputIdentity): Promise<void> {
-    this.state.input = {
+    const saved: InputIdentity = {
       kind: identity.kind,
       name: identity.name,
       sha256: identity.sha256,
     };
+    if (identity.sources) {
+      saved.sources = identity.sources.map((s) => ({ name: s.name, sha256: s.sha256 }));
+    }
+    this.state.input = saved;
     await this.save();
   }
 

@@ -103,7 +103,12 @@ async function init(): Promise<void> {
 
   void requestPersistentStorage();
 
-  await updateHealth();
+  const healthBadge = document.getElementById('health-badge')!;
+  const healthText = document.getElementById('health-text')!;
+  healthBadge.className = 'health-badge checking';
+  healthText.textContent = '检测后端连接中…';
+
+  void updateHealth();
   const healthTimer = setInterval(() => void updateHealth(), 30_000);
   window.addEventListener('pagehide', () => clearInterval(healthTimer));
 

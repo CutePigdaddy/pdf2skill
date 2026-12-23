@@ -3,7 +3,12 @@ import { Pdf2SkillError } from '../errors';
 import { mineruError } from './errors';
 import { extractMineruZip, parseJsonErrorBody } from './zipExtract';
 import { splitPdfIfNeeded } from '../pdf/splitter';
-import { ensureDir, writeBytes, copyDirFiles, getDir } from '../storage/opfs';
+import { copyImagesWithCollisionHandling, rewriteImageRefs } from './bundleUtils';
+import { ensureDir, writeBytes, writeText, copyDirFiles, getDir } from '../storage/opfs';
+
+export const BATCH_UPLOAD_LIMIT = 50;
+
+const UPLOAD_CONCURRENCY = 4;
 
 const PHASE_MAP: Record<string, string> = {
   'waiting-file': '上传中',
@@ -11,6 +16,13 @@ const PHASE_MAP: Record<string, string> = {
   running: '解析中',
   converting: '格式转换中',
   uploading: '上传中',
+};
+
+const STATE_PRIORITY: Record<string, number> = {
+  'waiting-file': 1,
+  pending: 2,
+  converting: 3,
+  running: 4,
 };
 
 export interface MinerUProgress {
@@ -26,7 +38,26 @@ export interface MinerUClientOptions {
   onProgress?: (p: MinerUProgress) => void;
 }
 
+export interface BatchSourceInput {
+  index: number;
+  name: string;
+  bytes: Uint8Array;
+  sourceDir: FileSystemDirectoryHandle;
+  prefix: string;
+}
+
+interface BatchPartItem {
+  dataId: string;
+  name: string;
+  bytes: Uint8Array;
+  targetDir: FileSystemDirectoryHandle;
+  sourceIndex: number;
+  partIndex: number;
+}
+
 interface FileResult {
+  data_id?: string;
+  file_name?: string;
   state: string;
   full_zip_url?: string;
   err_code?: string | number;
@@ -91,21 +122,27 @@ export class RemoteMinerUClient {
     return envelope as Record<string, unknown>;
   }
 
-  /** Request a signed upload URL (POST /file-urls/batch through the proxy). */
-  private async requestUploadUrl(filename: string): Promise<{ batchId: string; uploadUrl: string }> {
+  /** Request signed upload URLs for a batch of files (POST /file-urls/batch through the proxy). */
+  private async requestUploadUrls(
+    files: Array<{ name: string; dataId: string }>,
+  ): Promise<{ batchId: string; uploadUrls: string[] }> {
     const remote = this.config.mineru.remote;
-    const filePayload: Record<string, unknown> = {
-      name: filename,
-      is_ocr: remote.is_ocr,
+    const filePayloads = files.map((file) => {
+      const item: Record<string, unknown> = {
+        name: file.name,
+        data_id: file.dataId,
+        is_ocr: remote.is_ocr,
+      };
+      if (remote.page_ranges) item.page_ranges = remote.page_ranges;
+      return item;
+    });
+
+    const payload: Record<string, unknown> = {
+      files: filePayloads,
+      model_version: remote.model_version,
       enable_formula: remote.enable_formula,
       enable_table: remote.enable_table,
       language: this.config.mineru.language,
-    };
-    if (remote.page_ranges) filePayload.page_ranges = remote.page_ranges;
-
-    const payload: Record<string, unknown> = {
-      files: [filePayload],
-      model_version: remote.model_version,
     };
     if (remote.extra_formats?.length) payload.extra_formats = remote.extra_formats;
 
@@ -117,8 +154,18 @@ export class RemoteMinerUClient {
     if (data.code !== 0) {
       throw mineruError(data.code as string, String(data.msg ?? ''));
     }
-    const result = data.data as { batch_id: string; file_urls: string[] };
-    return { batchId: result.batch_id, uploadUrl: result.file_urls[0] };
+    const result = data.data as { batch_id?: string; file_urls?: string[] };
+    const batchId = result?.batch_id;
+    const uploadUrls = result?.file_urls;
+    if (!batchId || !Array.isArray(uploadUrls) || uploadUrls.length !== files.length) {
+      throw new Pdf2SkillError(
+        'MINERU_API',
+        `MinerU 返回的上传链接数量与请求不一致（期望 ${files.length}，实际 ${Array.isArray(uploadUrls) ? uploadUrls.length : 0}）`,
+        '请重试',
+        'mineru',
+      );
+    }
+    return { batchId, uploadUrls };
   }
 
   /** PUT the PDF bytes to the signed URL (streamed through the proxy). */
@@ -147,9 +194,51 @@ export class RemoteMinerUClient {
     }
   }
 
-  /** Poll until the batch completes (10s interval, 1800s timeout). */
-  private async waitForCompletion(batchId: string, timeoutMs = 1800_000): Promise<FileResult> {
+  /** Upload multiple parts to their signed URLs with bounded concurrency. */
+  private async uploadParts(
+    items: BatchPartItem[],
+    uploadUrls: string[],
+    concurrency = UPLOAD_CONCURRENCY,
+  ): Promise<void> {
+    const workerCount = Math.min(concurrency, items.length);
+    let next = 0;
+    let hasError = false;
+    let firstError: unknown;
+    const worker = async (): Promise<void> => {
+      while (!hasError && next < items.length) {
+        if (this.opts.signal?.aborted) {
+          if (!hasError) {
+            hasError = true;
+            firstError = new DOMException('Aborted', 'AbortError');
+          }
+          return;
+        }
+        const i = next++;
+        try {
+          await this.uploadPdf(uploadUrls[i], items[i].bytes);
+        } catch (e) {
+          if (!hasError) {
+            hasError = true;
+            firstError = e;
+          }
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (hasError) throw firstError;
+  }
+
+  /** Poll a shared batch_id until every submitted item finishes (10s interval, 1800s timeout). */
+  private async waitForBatchCompletion(
+    batchId: string,
+    batchItems: BatchPartItem[],
+    timeoutMs = 1800_000,
+    globalOffset = 0,
+    globalTotal = batchItems.length,
+  ): Promise<Map<string, FileResult>> {
     const url = this.api(`/api/mineru/extract-results/batch/${encodeURIComponent(batchId)}`);
+    const itemByDataId = new Map<string, BatchPartItem>(batchItems.map((item) => [item.dataId, item]));
     const start = Date.now();
     for (;;) {
       if (Date.now() - start > timeoutMs) {
@@ -159,37 +248,140 @@ export class RemoteMinerUClient {
       if (data.code !== 0) {
         throw mineruError(data.code as string, String(data.msg ?? ''));
       }
-      const results = (data.data as { extract_result?: FileResult[] }).extract_result ?? [];
+      const results = (data.data as { extract_result?: FileResult[] } | null | undefined)?.extract_result ?? [];
       if (results.length === 0) {
-        this.emitProgress('pending');
+        this.opts.onProgress?.({
+          phase: globalTotal > 1 ? `排队中 ${globalOffset}/${globalTotal} 完成` : PHASE_MAP.pending,
+          pct: globalTotal > 0 ? Math.trunc((globalOffset / globalTotal) * 100) : 0,
+          extracted: 0,
+          total: 0,
+        });
         await this.sleep(10_000);
         continue;
       }
-      const fileResult = results[0];
-      if (fileResult.state === 'done') {
-        this.emitProgress('done', 1, 1);
-        return fileResult;
+
+      const matched = new Map<string, FileResult>();
+      for (let idx = 0; idx < results.length; idx++) {
+        const res = results[idx];
+        const targetItem =
+          res.data_id && itemByDataId.has(res.data_id)
+            ? itemByDataId.get(res.data_id)
+            : !res.data_id && idx < batchItems.length
+              ? batchItems[idx]
+              : undefined;
+        if (targetItem) matched.set(targetItem.dataId, res);
       }
-      if (fileResult.state === 'failed') {
-        throw mineruError(fileResult.err_code, fileResult.err_msg ?? 'Unknown error');
+
+      let doneCount = 0;
+      let extractedPages = 0;
+      let totalPages = 0;
+      let partProgressSum = 0;
+      let activeState = 'pending';
+      let activePriority = 0;
+
+      for (const item of batchItems) {
+        const fileResult = matched.get(item.dataId);
+        if (!fileResult) continue;
+
+        if (fileResult.state === 'failed') {
+          const err = mineruError(fileResult.err_code, fileResult.err_msg ?? 'Unknown error');
+          throw new Pdf2SkillError(err.code, `${item.name}: ${err.message}`, err.advice, 'mineru');
+        }
+
+        const progress = fileResult.extract_progress ?? {};
+        const ext = progress.extracted_pages ?? 0;
+        const tot = progress.total_pages ?? 0;
+        extractedPages += ext;
+        totalPages += tot;
+
+        if (fileResult.state === 'done') {
+          doneCount++;
+          partProgressSum += 1;
+        } else {
+          partProgressSum += tot > 0 ? Math.min(1, ext / tot) : 0;
+          const prio = STATE_PRIORITY[fileResult.state] ?? 1;
+          if (prio > activePriority) {
+            activePriority = prio;
+            activeState = fileResult.state;
+          }
+        }
       }
-      const progress = fileResult.extract_progress ?? {};
-      this.emitProgress(
-        fileResult.state,
-        progress.extracted_pages ?? 0,
-        progress.total_pages ?? 0,
+
+      if (doneCount === batchItems.length) {
+        if (globalTotal === 1) {
+          this.emitProgress('done', Math.max(extractedPages, 1), Math.max(totalPages, 1));
+        } else {
+          const completedGlobal = globalOffset + doneCount;
+          this.opts.onProgress?.({
+            phase: `解析中 ${completedGlobal}/${globalTotal} 完成`,
+            pct: Math.trunc((completedGlobal / globalTotal) * 100),
+            extracted: extractedPages,
+            total: totalPages,
+          });
+        }
+        return matched;
+      }
+
+      const pct = Math.min(
+        100,
+        globalTotal === 1 && totalPages > 0
+          ? Math.trunc((extractedPages / totalPages) * 100)
+          : Math.trunc(((globalOffset + partProgressSum) / globalTotal) * 100),
       );
+      const basePhase = PHASE_MAP[activeState] ?? activeState;
+      const phase =
+        globalTotal > 1 ? `${basePhase} ${globalOffset + doneCount}/${globalTotal} 完成` : basePhase;
+      this.opts.onProgress?.({ phase, pct, extracted: extractedPages, total: totalPages });
       await this.sleep(10_000);
     }
   }
 
+  /** Submit all parts in sequential batches of <= BATCH_UPLOAD_LIMIT, upload, and poll each batch. */
+  private async submitAndPollParts(parts: BatchPartItem[]): Promise<Map<string, FileResult>> {
+    const allResults = new Map<string, FileResult>();
+    if (parts.length === 0) return allResults;
+
+    for (let offset = 0; offset < parts.length; offset += BATCH_UPLOAD_LIMIT) {
+      const chunk = parts.slice(offset, offset + BATCH_UPLOAD_LIMIT);
+      this.opts.onProgress?.({
+        phase: parts.length > 1 ? `上传中 ${offset}/${parts.length} 完成` : PHASE_MAP.uploading,
+        pct: Math.trunc((offset / parts.length) * 100),
+        extracted: 0,
+        total: 0,
+      });
+      const { batchId, uploadUrls } = await this.requestUploadUrls(
+        chunk.map((item) => ({ name: item.name, dataId: item.dataId })),
+      );
+      await this.uploadParts(chunk, uploadUrls);
+      const batchResults = await this.waitForBatchCompletion(
+        batchId,
+        chunk,
+        1800_000,
+        offset,
+        parts.length,
+      );
+      for (const [dataId, res] of batchResults) {
+        allResults.set(dataId, res);
+      }
+    }
+    return allResults;
+  }
+
   private async sleep(ms: number): Promise<void> {
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(resolve, ms);
-      this.opts.signal?.addEventListener('abort', () => {
+    const signal = this.opts.signal;
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
         clearTimeout(t);
         reject(new DOMException('Aborted', 'AbortError'));
-      }, { once: true });
+      };
+      const t = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -228,44 +420,48 @@ export class RemoteMinerUClient {
   }
 
   /**
-   * Convert one PDF part: upload → poll → download → extract into
-   * ``jobRoot/{partStem}`` (zip saved alongside), images copied to
-   * ``jobRoot/images``. Returns the raw Markdown text.
+   * Download one completed part ZIP, extract into `part.targetDir/{partStem}`,
+   * and copy extracted images into `part.targetDir/images`.
    */
-  private async processSinglePdf(
-    partName: string,
-    partBytes: Uint8Array,
-    jobRoot: FileSystemDirectoryHandle,
-  ): Promise<string> {
-    const { batchId, uploadUrl } = await this.requestUploadUrl(partName);
-    await this.uploadPdf(uploadUrl, partBytes);
-    const result = await this.waitForCompletion(batchId);
+  private async downloadAndExtractPart(part: BatchPartItem, result: FileResult): Promise<string> {
     const zipUrl = result.full_zip_url;
     if (!zipUrl) {
-      throw new Pdf2SkillError('MINERU_API', 'MinerU 结果缺少 full_zip_url', '请重试', 'mineru');
+      throw new Pdf2SkillError('MINERU_API', `${part.name}: MinerU 结果缺少 full_zip_url`, '请重试', 'mineru');
     }
     const zipBytes = await this.downloadZip(zipUrl);
 
-    const partStem = partName.replace(/\.pdf$/i, '');
-    const extractDir = await ensureDir(jobRoot, partStem);
+    const partStem = part.name.replace(/\.pdf$/i, '');
+    const extractDir = await ensureDir(part.targetDir, partStem);
     await writeBytes(extractDir, 'remote_mineru_output.zip', zipBytes);
     const { mdText, mdPath } = await extractMineruZip(zipBytes, extractDir);
 
-    // Copy images next to the md file into jobRoot/images (Python: output_dir.parent/images)
+    // Copy images next to the md file into targetDir/images (Python: output_dir.parent/images)
     const mdSegs = mdPath.split('/').filter(Boolean);
     mdSegs.pop();
     const imgDir = await getDir(extractDir, mdSegs.concat('images').join('/'));
     if (imgDir) {
-      const targetImgDir = await ensureDir(jobRoot, 'images');
+      const targetImgDir = await ensureDir(part.targetDir, 'images');
       await copyDirFiles(imgDir, targetImgDir);
     }
     return mdText;
   }
 
+  private joinPartMarkdowns(partMarkdowns: string[]): string {
+    const mdContents: string[] = [];
+    for (let i = 0; i < partMarkdowns.length; i++) {
+      if (i > 0) {
+        mdContents.push('\n\n---\n\n');
+        mdContents.push(`# Part ${i + 1}\n\n`);
+      }
+      mdContents.push(partMarkdowns[i]);
+    }
+    return mdContents.join('');
+  }
+
   /**
-   * Full Stage 1 conversion: split if over the page limit, process each part,
-   * concatenate with ``\n\n---\n\n# Part N`` separators. Returns the combined
-   * Markdown text. The caller is responsible for the full.md idempotency check.
+   * Full Stage 1 conversion: split if over the page limit, submit all parts in
+   * shared batches of <= 50, download/extract each part, and concatenate with
+   * `\n\n---\n\n# Part N` separators.
    */
   async process(
     pdfBytes: Uint8Array,
@@ -279,16 +475,93 @@ export class RemoteMinerUClient {
       const splitsDir = await ensureDir(jobRoot, 'splits');
       for (const part of parts) await writeBytes(splitsDir, part.name, part.bytes);
     }
+    const batchItems: BatchPartItem[] = parts.map((part, idx) => ({
+      dataId: `p${String(idx + 1).padStart(2, '0')}`,
+      name: part.name,
+      bytes: part.bytes,
+      targetDir: jobRoot,
+      sourceIndex: 0,
+      partIndex: idx,
+    }));
+    const results = await this.submitAndPollParts(batchItems);
     const mdContents: string[] = [];
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      const content = await this.processSinglePdf(part.name, part.bytes, jobRoot);
-      if (i > 0) {
-        mdContents.push('\n\n---\n\n');
-        mdContents.push(`# Part ${i + 1}\n\n`);
+    for (const item of batchItems) {
+      const res = results.get(item.dataId);
+      if (!res) {
+        throw new Pdf2SkillError('MINERU_API', `${item.name}: 缺少 MinerU 解析结果`, '请重试', 'mineru');
       }
-      mdContents.push(content);
+      mdContents.push(await this.downloadAndExtractPart(item, res));
     }
-    return mdContents.join('');
+    return this.joinPartMarkdowns(mdContents);
+  }
+
+  /**
+   * Batch Stage 1 conversion across multiple Source PDFs: splits each source if
+   * needed, flattens all pending parts into shared `/file-urls/batch` calls
+   * (<= 50 parts per batch), downloads and extracts each source's parts, copies
+   * images into `sharedImagesDir` with collision handling, writes each
+   * `sourceDir/full.md`, and invokes `onSourceCompleted`.
+   */
+  async processBatchSources(
+    sources: BatchSourceInput[],
+    sharedImagesDir: FileSystemDirectoryHandle,
+    onSourceCompleted?: (sourceIndex: number, markdown: string) => Promise<void>,
+  ): Promise<Array<{ index: number; markdown: string }>> {
+    const pageLimit = this.config.pdf.page_limit;
+    const orderedSources = [...sources].sort((a, b) => a.index - b.index);
+    const sourcePlans: Array<{ source: BatchSourceInput; items: BatchPartItem[] }> = [];
+    const allParts: BatchPartItem[] = [];
+
+    for (const source of orderedSources) {
+      const parts = await splitPdfIfNeeded(source.bytes, source.name, pageLimit);
+      if (parts.length > 1) {
+        const splitsDir = await ensureDir(source.sourceDir, 'splits');
+        for (const part of parts) await writeBytes(splitsDir, part.name, part.bytes);
+      }
+      const safePrefix = source.prefix.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 120);
+      const items: BatchPartItem[] = parts.map((part, partIdx) => ({
+        dataId: `s${safePrefix}_p${String(partIdx + 1).padStart(2, '0')}`,
+        name: part.name,
+        bytes: part.bytes,
+        targetDir: source.sourceDir,
+        sourceIndex: source.index,
+        partIndex: partIdx,
+      }));
+      sourcePlans.push({ source, items });
+      allParts.push(...items);
+    }
+
+    const results = await this.submitAndPollParts(allParts);
+    const outputs: Array<{ index: number; markdown: string }> = [];
+
+    for (const { source, items } of sourcePlans) {
+      const partMarkdowns: string[] = [];
+      for (const item of items) {
+        const res = results.get(item.dataId);
+        if (!res) {
+          throw new Pdf2SkillError('MINERU_API', `${item.name}: 缺少 MinerU 解析结果`, '请重试', 'mineru');
+        }
+        partMarkdowns.push(await this.downloadAndExtractPart(item, res));
+      }
+      let md = this.joinPartMarkdowns(partMarkdowns);
+      const srcImgDir = await getDir(source.sourceDir, 'images');
+      if (srcImgDir) {
+        const renames = await copyImagesWithCollisionHandling(
+          srcImgDir,
+          sharedImagesDir,
+          source.prefix,
+        );
+        if (renames.size > 0) {
+          md = rewriteImageRefs(md, renames);
+        }
+      }
+      await writeText(source.sourceDir, 'full.md', md);
+      if (onSourceCompleted) {
+        await onSourceCompleted(source.index, md);
+      }
+      outputs.push({ index: source.index, markdown: md });
+    }
+
+    return outputs;
   }
 }

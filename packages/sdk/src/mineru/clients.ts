@@ -1,3 +1,3 @@
-export { RemoteMinerUClient } from './mineruClient';
-export type { MinerUProgress, MinerUClientOptions } from './mineruClient';
+export { RemoteMinerUClient, BATCH_UPLOAD_LIMIT } from './mineruClient';
+export type { MinerUProgress, MinerUClientOptions, BatchSourceInput } from './mineruClient';
 export { LocalMinerUClient } from './localMineru';
