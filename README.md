@@ -1,41 +1,76 @@
-# pdf2skill
+<div align="center">
 
-将 PDF 教材、文档和书籍自动转换为结构化知识索引与可复用技能库。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-lockup-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-lockup.svg" />
+  <img alt="pdf2skill" src="docs/assets/logo-lockup.svg" width="320" />
+</picture>
 
-## 功能特性
+**将 PDF 教材、技术手册、行业规范与论文集自动提炼为结构化知识索引与可复用 AI Skill 库**
 
-- **PDF 解析**：基于 MinerU 引擎，支持 remote API 和 local Gradio 双模式，保留公式、表格与图片
-- **语义切分**：LLM 驱动的策略性分块，保护不可分割的逻辑单元（习题集、定理证明、代码块）
-- **树状合并**：递归剥离大块内容，Levenshtein 模糊匹配定位子标题，直至每块在 token 阈值内
-- **技能生成**：为每个 chunk 提取关键词标签，生成 SKILL.md 主索引和独立参考文件
-- **OpenAI 兼容**：所有 LLM 请求走 OpenAI Chat Completions 格式，支持任意兼容供应商
-- **断点续传**：Stage 2/3 独立 checkpoint；输入按类型、文件名和 SHA-256 绑定，换内容会拒绝复用旧任务；Peeling 按 chunk 缓存已完成子树，`--from-stage` 选择性重跑、`--restart` 全部重来
-- **纯前端模式**：TypeScript SDK（`@pdf2skill/sdk`）在浏览器内完成全部流水线（OPFS 存储、断点续传、zip 导出），后端只做 LLM / MinerU 代理
-- **Web 界面**：Vite + TS 演示界面，配置/运行/输出一站式操作；`python frontend/server.py` 单入口托管构建后的界面与代理 API
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-1e40af?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Node.js 18+](https://img.shields.io/badge/Node.js-18%2B-111315?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![OpenAI Compatible](https://img.shields.io/badge/LLM-OpenAI%20Compatible-3b82f6?style=flat-square)](https://platform.openai.com/docs/api-reference/chat)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1c542d?style=flat-square)](LICENSE)
+
+[核心特性](#核心特性) · [快速启动](#快速启动) · [Web 工作台](#web-工作台说明) · [CLI 使用](#cli-使用) · [原理与流水线](#pdf-如何变成-skill) · [TypeScript SDK](#纯前端模式sdk--演示界面) · [配置指南](#配置)
+
+</div>
+
+---
+
+## 为什么选择 pdf2skill
+
+把整本几百页的教材、芯片手册或行业规范直接塞给 LLM，往往会遇到**上下文溢出、公式表格损坏、章节逻辑被硬截断、检索召回失真**等问题。
+
+`pdf2skill` 通过四阶段确定性流水线，把静态 PDF 转化为 AI Agent 可直接按需查阅的技能包（`SKILL.md` 主索引 + `references/` 语义分块文件 + 完整图表资源）：
+
+- **保真解析**：基于 MinerU 保留标题层级、LaTeX 公式、表格、代码块与图片。
+- **结构感知切分**：不按固定字数暴力截断，而是先看全文目录树做章级规划，再递归剥离（TOC Peeling）超限大块，自动保护习题集、定理证明、代码块等不可分割单元。
+- **即装即用**：一键导出标准 Skill ZIP（`SKILL.md` + `references/`），可直接挂载到支持 Agent Skills 的工作流中使用。
+
+---
+
+## 核心特性
+
+- **双引擎 PDF 解析（MinerU）**：支持官方 Remote API（含超页自动拆分与批量轮询）与自部署 Local Gradio 双模式；支持直接导入 Markdown 跳过 Stage 1。
+- **多 PDF 打包输入（Multi-PDF Bundle）**：Web 工作台与 SDK 支持一次上传多份 PDF 并自定义顺序，逐份解析后按 `# <文件名>` 边界拼接为统一 `full.md`（支持按源 PDF 粒度的 Stage 1 断点续跑），同时独立生成 `merged.pdf` 供单独下载（见 [ADR-0001](docs/adr/0001-per-pdf-parsing-with-separate-merged-pdf.md)）。
+- **语义分块 + 递归 TOC 剥离**：Stage 2 仅用标题树规划章级切分；Stage 3 对超限块递归提取子标题锚点并用 Levenshtein 模糊匹配定位，直至每个叶子块控制在 token 阈值内。
+- **细粒度断点续传与防污染指纹**：Stage 2/3/4 独立 checkpoint；输入按类型、文件名（及多文件顺序）与 SHA-256 绑定，输入变更拒绝误用旧产物；Stage 3 按子树哈希缓存 `peeling_cache/`，局部重跑不重复消耗 Token。
+- **OpenAI 兼容多阶段路由**：所有 LLM 请求走 OpenAI Chat Completions 格式，Chunking / Peeling / Skill Engine 三个阶段可独立配置不同 Provider、模型与思考强度（`reasoning_effort`）。
+- **纯前端流水线 + 蓝图工作台**：提供 `@pdf2skill/sdk`（浏览器 OPFS 存储、断点续传、双 ZIP / `merged.pdf` 导出）与 Swiss Blueprint Slate 风格 Web 工作台；后端瘦身为纯代理，API Key 仅存于服务端 `.env`，绝不进入浏览器。
+
+---
 
 ## Pipeline 概览
 
-```
-PDF ──► MinerU ──► Chunking ──► Peeling ──► Skill Engine
-  Stage 1      Stage 2       Stage 3      Stage 4
- (MinerU)     (LLM)         (LLM)        (LLM)
-              ✓ checkpoint  ✓ checkpoint
+```text
+PDF / Multi-PDF / Markdown
+      │
+      ▼  Stage 1 (MinerU: Remote 批量轮询 / Local Gradio)
+full.md + images/  (+ merged.pdf)
+      │
+      ▼  Stage 2 (LLM Chunking — 仅看标题树做章级规划)    ✓ checkpoint
+full_chunks_original/
+      │
+      ▼  Stage 3 (LLM Peeling — 递归 TOC 剥离 + 子树缓存)  ✓ checkpoint
+full_chunks/ (chunks/ + chunks_index.json + tree.json)
+      │
+      ▼  Stage 4 (Skill Engine — 概览 / 标签 / 命名)       ✓ per-chunk checkpoint
+generated_skills/ (SKILL.md + references/)
 ```
 
-- Stage 1 (MinerU)：调用 MinerU（remote API 或 local Gradio）将 PDF 转为 Markdown
-- Stage 2 (Chunking)：LLM 分析全文目录结构，生成语义分块策略
-- Stage 3 (Peeling)：递归剥离超过阈值的大块（TOC 剥离），生成最终 chunk 树
-- Stage 4 (Skill Engine)：生成 SKILL.md 索引和参考文件；入口每次都执行，内部按 chunk 细粒度续跑
+> 每一阶段的详细算法、数据结构与断点行为见下文「[PDF 如何变成 Skill](#pdf-如何变成-skill)」。
 
-> PDF 如何一步步变成 Skill 包、每一阶段产出什么，见下文「PDF 如何变成 Skill」。
+---
 
 ## 快速启动
 
-第一次使用建议选 **Web 工作台**：配置、运行、断点续跑和下载都在浏览器里完成，不用记命令行参数。只想用命令行、或服务器上没有 Node.js，用下面的 **CLI**。两种方式共用同一套 Python 依赖。以下命令均在项目根目录执行。
+第一次使用建议选 **Web 工作台**：配置、多文件上传、实时日志、断点续跑与产物导出都在浏览器里完成。适合批处理或无 Node.js 环境时使用 **CLI**。两种方式共用同一套 Python 依赖，以下命令均在项目根目录执行。
 
 ### 0. 安装 Python 依赖（通用）
 
-需要 Python 3.10+。
+需要 **Python 3.10+**。
 
 ```bash
 python -m venv venv
@@ -48,76 +83,79 @@ source venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-### 方式 A：Web 工作台（推荐第一次使用）
+### 方式 A：Web 工作台（推荐）
 
-额外需要 Node.js 18+。工作台包含教程、配置、运行、输出四个页面。
+额外需要 **Node.js 18+**。工作台包含 **教程 / 配置 / 运行 / 输出** 四个页面。
 
 ```bash
 npm install
-npm run build            # 构建 SDK + 工作台；首次和改前端代码后需要
+npm run build            # 构建 @pdf2skill/sdk 与 Web 工作台（首次和改前端代码后执行）
 python frontend/server.py
 ```
 
-打开 **http://localhost:8501**，完成首次配置：
+浏览器打开 **http://localhost:8501**，按步骤完成首次配置：
 
-1. **配置 → Provider 管理**：确认或新增 Provider，填写 `base_url` 和三个阶段模型。
-2. **配置 → API Keys**：填 LLM Key 后点该行的「设置」；MinerU remote 模式再填 `MINERU_API_KEY`。设置后 Key 会写入服务端 `.env`，重启后保留，不保存在浏览器。
-3. **保存配置**：把 Provider、模型、PDF 与 MinerU 参数同步到 `config/settings.yaml`。
-4. **运行**：上传 PDF 或 Markdown，点「开始运行」；完成后在「输出」页下载整包 zip 或 Skill zip。
+1. **配置 → Provider 管理**：确认或新增 Provider，填写 `base_url`、三阶段模型与可选思考强度。
+2. **配置 → API Keys**：填入 LLM Key 后点击该行的「设置」；使用 MinerU Remote 模式时再填入 `MINERU_API_KEY`。Key 会写入服务端 `.env` 并立即生效，重启后保留，不会保存在浏览器。
+3. **保存配置**：将 Provider、路由、PDF 与 MinerU 参数同步写入 `config/settings.yaml`。
+4. **运行**：上传单个 PDF、多个 PDF（支持拖拽排序）或 Markdown 文件，点击「开始运行」；完成后在「输出」页预览或导出 **Skill ZIP** / **整包 ZIP** / **`merged.pdf`**。
 
-> 使用自部署 MinerU 时，在配置页切换到「本地模式」并填写 Gradio 地址，不需要 `MINERU_API_KEY`。
-> 如果页面提示「代理后端未连接」，请确认是用 `python frontend/server.py` 启动的（它同时提供界面与 `/api/*`），而不是普通静态文件服务器。
+> - 使用自部署 MinerU 时，在配置页切换到「本地模式」并填写 Gradio 地址，无需 `MINERU_API_KEY`。
+> - 若页面提示「代理后端未连接」，请确认通过 `python frontend/server.py` 启动（同时托管静态资源与 `/api/*`），而非普通静态服务器。
 
-### 方式 B：CLI（只要 Python，适合批处理）
+### 方式 B：CLI（纯 Python，适合批处理）
 
 ```bash
 python main.py "path/to/book.pdf"
 ```
 
-首次运行会自动启动引导向导，按提示填写 Provider、模型、MinerU 和 Key（写入 `.env`）。也可以手动创建：
+首次运行会自动进入引导向导，按提示配置 Provider、模型、MinerU 和 Key（写入 `.env`）。也可手动配置：
 
 ```bash
 cp .env.example .env
-# 编辑 .env，至少填一个 LLM Provider Key；remote MinerU 还需 MINERU_API_KEY
+# 编辑 .env，至少填写一个 LLM Provider Key；remote MinerU 还需 MINERU_API_KEY
 ```
 
-输出在 `--output` 指定的目录（默认 `outputs/`；交互式入口 `run_test.py` 默认 `outputs/<文件名>/`）。常用续跑命令：
+输出默认写入 `--output` 指定目录（默认 `outputs/`；交互式入口 `run_test.py` 默认写入 `outputs/<文件名>/`）。常用续跑命令：
 
 ```bash
-python main.py "path/to/book.pdf" --from-stage llm_chunking  # 保留 Stage 1，只重跑分块
-python main.py "path/to/book.pdf" --restart                  # 清空断点，全部重来
+python main.py "path/to/book.pdf" --from-stage llm_chunking  # 保留 Stage 1，重跑分块并复用未变子树缓存
+python main.py "path/to/book.pdf" --restart                  # 清空断点与缓存，从头运行
 ```
 
-更多参数见「CLI 使用」。
+### 首次启动排错清单
 
-### 第一次启动检查
+| 现象 | 排查方式 |
+|------|----------|
+| 打不开 `8501` 端口 | 确认 `python frontend/server.py` 仍在运行，且 `8501` 未被占用 |
+| 提示「代理后端未连接」 | 正式使用请运行 `python frontend/server.py`；仅开发热更新时才分开运行 `proxy_server.py` + `npm run dev:app` |
+| 报错 `NO_API_KEY` | 到「配置 → API Keys」设置对应 Provider Key；Remote MinerU 需额外设置 `MINERU_API_KEY` |
+| 反向代理或更换域名被拒绝 | 启动前通过环境变量 `PDF2SKILL_ALLOWED_HOSTS` 追加允许的 Host（防 DNS Rebinding） |
 
-- **打不开 8501**：确认 `python frontend/server.py` 还在运行，端口没有被其他程序占用。
-- **提示未连接代理后端**：正式使用请用 `frontend/server.py`（同时提供界面与 `/api/*`）；只有开发模式才分开启动 `proxy_server.py` + Vite。
-- **报 `NO_API_KEY`**：到「配置 → API Keys」设置对应 Provider 的 Key；远程 MinerU 还需要 `MINERU_API_KEY`。
-- **通过反向代理或换端口访问**：启动前用 `PDF2SKILL_ALLOWED_HOSTS` 追加实际 Host，否则会被 DNS rebinding 防护拒绝。
+---
 
 ## Web 工作台说明
 
-`server.py` 同时托管构建后的工作台与 `/api/*` 代理（LLM / MinerU 转发）。API Key 只保存在服务端：在「配置」面板设置后会写入项目根目录 `.env` 并立即生效，重启后仍保留；运行时的 LLM 请求只携带 Provider 名称，浏览器不会拿到 Key。前端开发时改用下文的 Vite 开发模式。
+Web 工作台采用 **Swiss Blueprint Slate** 工程蓝图界面，由 `frontend/server.py` 单入口同时托管构建产物与 `/api/*` 代理：
 
-「配置」面板的 Provider、模型、思考强度、PDF 与 MinerU 参数会先保存到浏览器 localStorage，点「保存配置」时再同步写入 `config/settings.yaml`；新浏览器或换 origin 打开时会自动从服务端恢复配置，「从服务端导入」也可手动恢复。
+- **安全边界**：API Key 仅保存在服务端 `.env`，浏览器请求只携带 Provider 名称，Key 绝不暴露给前端。
+- **配置双向同步**：「配置」页参数保存在浏览器 `localStorage`，点「保存配置」写入服务端 `config/settings.yaml`；换浏览器或新 origin 打开时会自动从服务端恢复，也可手动「从服务端导入」。
+- **多 PDF 打包与排序**：「运行」页支持单 PDF、多 PDF 队列（支持排序、移除、单独校验）与 Markdown 输入；多 PDF 模式下逐份经 MinerU 批量轮询解析，并独立生成可下载的 `merged.pdf`（不打入 ZIP 避免体积膨胀）。
+- **OPFS 断点续跑**：任务保存在浏览器 OPFS（按 origin 隔离），已完成 Stage 1 的任务可在「运行」或「输出」页直接继续，无需重新上传原文件。
+- **CLI 任务桥接**：「运行」页支持「从磁盘导入任务」——通过 `GET /api/jobs` 与 `GET /api/jobs/{id}/bundle` 将服务端 `outputs/` 中的 checkpoint、`full.md`、图片与产物导入浏览器 OPFS 后继续运行。
+- **双模式日志**：「运行」页默认展示阶段与关键状态（带时间戳与级别）；勾选「详细」可查看逐 chunk、锚点匹配与缓存命中日志（最多保留 500 行）。
 
-「运行」页可以直接选择当前浏览器 OPFS 中已完成 Stage 1 的任务继续，无需重新上传原文件；「输出」页也提供「继续任务」入口。浏览器任务按 origin 隔离（`127.0.0.1:8501`、`localhost:8501`、`5173` 各自独立）。
-
-CLI 写在项目根目录 `outputs/` 的任务不会自动出现在浏览器列表里，但可以在「运行」页点「从磁盘导入任务」：服务端 `GET /api/jobs` 列出可续跑的磁盘任务，`GET /api/jobs/{id}/bundle` 打包 checkpoint、`full.md`、图片、分块与技能文件，浏览器解压写入 OPFS 后即可按原有阶段数继续。打包会排除 `splits/`、MinerU 分段目录与原始 zip。同名任务不会被覆盖，需先在「输出」页删除旧任务。
-
-「运行」页日志默认只显示阶段与关键状态，带时间戳和级别；勾选「详细」可展开逐 chunk、锚点与缓存日志，日志最多保留 500 行。
-
-开发模式（前端热更新）：
+### 前端开发模式（热更新）
 
 ```bash
-# 终端 1：代理后端（8502）
+# 终端 1：启动瘦代理后端（默认 8502）
 python frontend/proxy_server.py
-# 终端 2：Vite 开发服务器
+
+# 终端 2：启动 Vite 开发服务器（默认 5173）
 npm run dev:app
-# 浏览器访问 http://localhost:5173
 ```
+
+---
 
 ## CLI 使用
 
@@ -125,232 +163,129 @@ npm run dev:app
 # 交互式选择文件与参数
 python run_test.py
 
-# 直接处理
+# 直接处理单个 PDF
 python main.py "path/to/book.pdf"
-python main.py "path/to/book.pdf" --output outputs
+python main.py "path/to/book.pdf" --output outputs/my-book
 
-# 只配置，不运行
+# 仅运行首次配置向导
 python main.py --setup
 ```
 
-断点续传：
+### 断点续传参数
 
 ```bash
-# 从 Stage 2 重新开始（保留 Stage 1 结果）
+# 从 Stage 2 重新开始（保留 Stage 1 的 full.md 与 peeling_cache/）
 python main.py "path/to/book.pdf" --from-stage llm_chunking
 
-# 清除所有 checkpoint，从头运行
+# 从 Stage 3 重新开始（保留 Stage 2 的 base chunks，仅补齐未完成子树）
+python main.py "path/to/book.pdf" --from-stage tree_merging
+
+# 清除全部 checkpoint 与缓存，从头运行
 python main.py "path/to/book.pdf" --restart
 ```
 
-`--from-stage` 可选值：`pdf_conversion`、`llm_chunking`、`tree_merging`
+`--from-stage` 可选值：`pdf_conversion`、`llm_chunking`、`tree_merging`。
 
-- `llm_chunking`：保留 Stage 1，重跑分块；内容未变化的 chunk 会复用 `peeling_cache/`，不会重做 Peeling
-- `tree_merging`：保留分块，只补齐尚未完成的 Peeling 子树
-- `pdf_conversion` / `--restart`：同时清空 `peeling_cache/`，避免旧 markdown 的剥离结果混入
-- 所有续跑都会校验输入类型、文件名和 SHA-256；输入变化时必须显式 `--restart`
-- 旧版本任务若没有输入指纹，也会要求先 `--restart`，避免把未知输入接到旧产物上
+- 所有续跑均会校验输入的 `kind`、文件名与内容 SHA-256；输入变化时必须显式 `--restart`，防止污染已有产物。
+- 缺少输入指纹的旧版任务也会提示先 `--restart`。
 
-Stage 2 本身是一次 LLM 规划调用（失败重试一次），没有可切的中间进度；Stage 3 的 Peeling 才按子树缓存。
+---
 
 ## PDF 如何变成 Skill
 
-一句话概括：**PDF 先被 MinerU 转成带标题层级的 Markdown，再由 LLM 按章节切成 base chunks，然后递归剥离成叶子 chunk 树，最后为每个叶子生成标签和引用文件，汇总成 `SKILL.md`。**
+一句话概括：**PDF 先由 MinerU 转为带标题层级的 Markdown，再由 LLM 按章节切出 base chunks，然后递归剥离为叶子 chunk 树，最后为每个叶子打标签并汇总成 `SKILL.md` 与 `references/`。**
 
 ```text
-book.pdf
-  │  Stage 1  MinerU：PDF → Markdown（公式/表格/图片保留）
+book.pdf (或 multi-PDF bundle)
+  │  Stage 1  MinerU：PDF → Markdown（公式 / 表格 / 图片保留；多 PDF 额外生成 merged.pdf）
   ▼
 full.md + images/
-  │  Stage 2  LLM 只看标题树，决定章级切分行号
+  │  Stage 2  LLM 仅看标题树，规划章级切分行号
   ▼
-full_chunks_original/           # 3~6 个 base chunks（按行号切）
-  │  Stage 3  超限的 base chunk 用 LLM 找子标题锚点，递归切分
+full_chunks_original/           # 3~6 个 base chunks（按行号切分，TOC 标记为 atomic）
+  │  Stage 3  超限 base chunk 递归定位子标题锚点（精确 + Levenshtein 模糊匹配）
   ▼
 full_chunks/
   ├── chunks/chunk_0001.md …    # 最终叶子 chunk
   ├── chunks_index.json         # 文件、标题、token 估算
-  └── tree.json                 # 完整父子层级
-  │  Stage 4  为每个叶子打标签，生成引用文件与主索引
+  └── tree.json                 # 完整父子层级树
+  │  Stage 4  生成书级概览、逐叶子打标签、生成技能名与主索引
   ▼
 generated_skills/
   ├── SKILL.md                  # name + description + Overview + Reference Guide
-  └── references/chunk_0001.md …# 每个叶子一份，可被 Skill 直接引用
+  └── references/
+      ├── chunk_0001.md …       # 带 frontmatter 的叶子引用文件
+      └── images/               # 保留的图片资源
 ```
 
 ### Stage 1：PDF → Markdown
 
-MinerU 负责把版式复杂的 PDF 还原成 Markdown，尽量保留：
+MinerU 将复杂版式 PDF 还原为 Markdown，保留 `#` 标题层级、公式、表格、代码块与 `images/` 引用：
 
-- 章节标题（Markdown `#` 层级，供 Stage 2 识别结构）
-- 公式、表格、代码块
-- 图片（落到 `images/`，并在 Markdown 中保留引用）
-
-两种模式：
-
-- **remote**：先检查页数；超过 `page_limit` 时按 `min(page_limit, 200)` 页拆成 `splits/*_partNN.pdf`，逐份请求签名上传地址、上传、轮询结果（约 10 秒一次，最长 30 分钟），下载结果 ZIP，解压后优先取 `full.md`，再把各分段的 Markdown 用 `---` 和 `# Part N` 拼回一个 `full.md`。
-- **local**：直接调用自部署的 MinerU Gradio 服务，不分页拆分；结果 ZIP 同样解压为 `full.md + images/`。
-
-Markdown 输入（Web/SDK 支持）会跳过 MinerU，直接写入 `input.md` 并标记 Stage 1 完成。Stage 1 结束后 checkpoint 只记一个 `md_file`；只要 `full.md` 还在，下次运行不会重新解析。
+- **Remote 模式**：检测页数，超 `page_limit` 时按 `min(page_limit, 200)` 页拆为 `splits/*_partNN.pdf`，申请签名上传地址、上传并批量轮询结果（约 10 秒一次，最长 30 分钟），下载解压后用 `---` 与 `# Part N` 拼接为统一 `full.md`。
+- **Local 模式**：直接调用自部署 MinerU Gradio 服务，不分页拆分。
+- **多 PDF 模式（Web / SDK）**：逐份解析各 Source PDF，按用户顺序以 `# <文件名去后缀>` 拼接为 `full.md` 并处理图片重名冲突；同时在任务开始时独立合并生成 `merged.pdf` 供单独下载（合并失败仅记录警告，不阻塞主流程）。
+- **Markdown 模式（Web / SDK）**：直接写入 `input.md` 并标记 Stage 1 完成。
 
 ### Stage 2：Markdown → base chunks
 
-这一阶段**不把全文塞给 LLM**，而是先在本地提取 Markdown 标题树：
+不向 LLM 发送全文，而是先在本地提取 Markdown 标题树与行号，让 LLM 返回 `chapter_splits` 与 `toc_range`：
 
-```text
-[Line 1] # 深入理解计算机系统
-[Line 18] ## 第 1 章 计算机系统漫游
-[Line 240] ## 第 2 章 信息的表示和处理
-[Line 610] ### 2.1 信息存储
-...
-```
-
-把标题树、总行数、总字符数交给 LLM，让它返回关键字段：
-
-```json
-{
-  "chapter_splits": [1, 18, 240, 610, 980],
-  "toc_range": [2, 17]
-}
-```
-
-本地随后按这些行号切出若干 **base chunks**（通常 3~6 个），保存到 `full_chunks_original/`，同时写入 checkpoint 的 `base_chunks`。TOC 范围内的 chunk 会被标记为 `is_atomic`，避免后续被切碎。
-
-关键点：
-
-- 切分单位是**章节/逻辑段**，不是固定字数窗口。
-- LLM 失败会重试一次；仍失败则退化为“每约 2000 行切一块”的均匀切分。
-- 退化切分**不会写 Stage 2 checkpoint**，下次运行会重新尝试 LLM 规划。
-- 每个 base chunk 记录 `start_line`、`end_line`、`content`；正文不会丢行。
+- 按章节/逻辑边界切出通常 3~6 个 base chunks，写入 `full_chunks_original/` 与 checkpoint。
+- `toc_range` 内的目录块自动标记 `is_atomic`，避免被拆碎。
+- LLM 失败重试一次；仍失败则退化为每约 2000 行均匀切分（退化结果**不写 Stage 2 checkpoint**，下次运行会重新尝试 LLM 规划）。
 
 ### Stage 3：base chunk → 叶子 chunk 树（Peeling）
 
-Stage 2 的块可能仍然很大（一整章、附录、习题集），Stage 3 负责递归“剥”到可管理的大小。
+对每个 chunk 递归执行：
 
-对每个 chunk：
+1. 加权估算 token（CJK 约 1 token/字，其他字符约 4 字符/token）。
+2. 不超过 `chunk_max_tokens`（默认 `10,000`）或已标记 `atomic`（如 TOC、习题集、完整证明、代码块）→ 直接作为叶子。
+3. 超过阈值 → 取前 40,000 字符请 LLM 给出 2~5 个切分锚点（约 30 字符/段）或判定 `is_atomic`。
+4. 原文先精确匹配锚点，失败则降级为 Levenshtein 模糊匹配；小于 `chunk_min_threshold`（默认 `1,000` 字符）的碎片自动并入相邻块。
+5. 递归剥离最多 `chunk_max_iterations`（默认 `5`）层，输出 `full_chunks/chunks/chunk_XXXX.md`、`tree.json` 与 `chunks_index.json`。
 
-1. 用加权估算 token：CJK 字符约 1 token/字，其他字符约 4 字符/token。
-2. 不超过 `chunk_max_tokens`（默认 10,000）→ 直接作为叶子。
-3. 已标记 atomic（TOC 由 Stage 2 强制保护；习题、证明、代码块等由 Stage 3 的 LLM 判断）→ 不再切分。
-4. 超过上限 → 把 chunk 前 40,000 字符交给 LLM，要求给出 2~5 个切分锚点（每段约 30 个字符）或声明 `is_atomic`。
-5. 在原文中定位锚点：先精确匹配；失败则用 Levenshtein 模糊匹配（允许少量标点/空格差异）。
-6. 按锚点位置切分；小于 `chunk_min_threshold`（默认 1,000 字符）的碎片与相邻块合并。
-7. 对每个子块递归执行 1~6，直到成为叶子；最多 `chunk_max_iterations`（默认 5）层。
-8. 把叶子内容写成 `full_chunks/chunks/chunk_XXXX.md`，完整层级写入 `tree.json`，文件与 token 估算写入 `chunks_index.json`。
-
-最终结构类似：
-
-```text
-Document
-├── 第 1 章 计算机系统漫游
-│   ├── chunk_0001.md
-│   └── chunk_0002.md
-├── 第 2 章 信息的表示和处理
-│   ├── 2.1 信息存储
-│   │   ├── chunk_0003.md
-│   │   └── chunk_0004.md
-│   └── 2.2 整数表示
-│       └── chunk_0005.md
-└── 习题集（atomic）
-    └── chunk_0006.md
-```
-
-Peeling 是成本最高、也最值得缓存的阶段：
-
-- 每个成功剥离的子树按 `content + title + parent_path + 行号 + iteration + 配置` 计算 SHA-256，缓存到 `peeling_cache/<hash>.json`。
-- 再次运行（例如只改 Stage 2 切分）时，内容未变的子树直接复用缓存，不再调用 LLM。
-- 只有“本次没有新增 LLM 错误”的子树才会写缓存；出错的块保持原样并记入 `peel_errors`，下次重试。
-- 只要 `peel_errors > 0`，Stage 3 就**不写 checkpoint**；下次运行会继续补齐，而不是把有错误的树当成完成。
+**子树缓存机制**：每个无错误剥离的子树按 `content + title + parent_path + 行号 + iteration + 配置` 计算 SHA-256 存入 `peeling_cache/<hash>.json`。只要存在 `peel_errors > 0`，Stage 3 就不会标记完成，下次续跑仅补齐失败分支。
 
 ### Stage 4：叶子 chunk → Skill 包
 
-Stage 4 把“一棵 chunk 树”变成 Claude Agent Skill 可用的目录结构：
+1. **书级概览**：基于标题树生成 `Overview` 与 frontmatter `description`。
+2. **逐 chunk 标签**：取每块前 2,000 字符提取主题关键词（如 `进程 | 虚拟内存 | 地址翻译`）。
+3. **引用文件与图片**：写入带 YAML frontmatter 的 `references/chunk_XXXX.md`，并同步复制 `images/` 到 `references/images/`。
+4. **技能命名**：优先采用用户指定的 `outputName`，否则由 LLM 生成并校验 kebab-case（小写字母/数字/中划线、≤64 字符、无首尾或连续 `-`）。
+5. **独立断点**：`generated_skills/.checkpoint.json` 按 chunk 细粒度记录进度；若 Stage 2/3 重跑导致树结构变更，该子 checkpoint 会自动清空重建。
 
-1. **书级概览**：根据标题树生成 `Overview`，并提取一段可放进 frontmatter 的描述。
-2. **逐 chunk 打标签**：对每个叶子取前 2,000 字符，让 LLM 输出关键词/主题标签，例如 `进程 | 虚拟内存 | 地址翻译`。
-3. **写引用文件**：每个叶子生成 `references/chunk_XXXX.md`，带 frontmatter：
+### 各阶段数据形态与续跑对照
 
-```md
+| 阶段 | 输出形态 | 计算方 | 断点粒度 |
+|------|----------|--------|----------|
+| 输入 | 单 PDF / 多 PDF Bundle / Markdown | 用户 | SHA-256 指纹绑定 |
+| Stage 1 | `full.md` + `images/`（多 PDF 含 `merged.pdf`） | MinerU | 整份 / 按 Source PDF |
+| Stage 2 | 3~6 个章级 base chunks | LLM（标题树） | 单次规划 |
+| Stage 3 | 叶子 chunk 树 + `tree.json` | LLM（递归锚点） | 按子树哈希缓存 |
+| Stage 4 | `SKILL.md` + `references/*.md` | LLM（概览/标签/命名） | 按 chunk 细粒度续跑 |
+
+| 续跑指令 | 保留产物 | 重跑 / 补齐范围 |
+|----------|----------|-----------------|
+| `--from-stage llm_chunking` | Stage 1 的 `full.md`、`peeling_cache/` | 重跑 Stage 2 规划；内容未变子树直接命中缓存 |
+| `--from-stage tree_merging` | Stage 2 的 base chunks、`peeling_cache/` | 仅补齐未完成的 Peeling 子树 |
+| `--from-stage pdf_conversion` / `--restart` | 无（清空 Stage 1 与缓存） | 从 PDF 解析开始全部重跑 |
+
 ---
-id: chunk_0003
-title: 2.1 信息存储
-parent_path: 深入理解计算机系统 > 第 2 章 信息的表示和处理
-start_line: 610
-end_line: 980
----
-
-<该 chunk 的 Markdown 原文>
-```
-
-> Stage 3 的叶子沿用所属 base chunk 的行号范围，所以这里的 `start_line` / `end_line` 表示章节范围，不是叶子的精确起止行。
-
-4. **生成技能名**：Web/SDK 优先使用用户指定的输出名；否则让 LLM 生成 kebab-case 名称，再校验（小写字母/数字/中划线、≤64 字符、不能首尾或连续 `-`），失败则从书名转换，最后回退到时间戳。
-5. **汇总 SKILL.md**：
-
-```md
----
-name: csapp-notes
-description: 深入理解计算机系统的结构化知识索引。Use this skill when...
----
-
-# 深入理解计算机系统
-
-## Overview
-（书级概览）
-
-## Reference Guide
-- [深入理解计算机系统 > 第 1 章 计算机系统漫游 > chunk_0001](references/chunk_0001.md): 进程 | 编译系统 | 存储层次
-- [深入理解计算机系统 > 第 2 章 信息的表示和处理 > 2.1 信息存储](references/chunk_0003.md): 补码 | 字节序 | 位运算
-```
-
-同时会把 `images/` 复制到 `references/images/`，保证引用文件里的图片仍然可用。
-
-Stage 4 有独立的 `generated_skills/.checkpoint.json`：书级概览、每个 chunk 的标签、技能名分别记录。中途中断后重跑只会补齐缺失的 chunk；但如果 Stage 2/3 重跑导致树结构变化，这个子 checkpoint 会被清空，避免旧标签描述新内容。
-
-### 各阶段数据形态
-
-| 阶段 | 数据形态 | 谁在计算 | 断点粒度 |
-|------|----------|----------|----------|
-| 输入 | PDF 或 Markdown | 用户 | — |
-| Stage 1 | `full.md` + `images/` | MinerU | 整段 Markdown |
-| Stage 2 | 若干按行号切分的 base chunks（通常 3~6 个） | LLM（只看标题树） | 一次 LLM 规划 |
-| Stage 3 | 叶子 chunk 树 + `tree.json` | LLM（按超限块逐个剥离） | 按子树缓存，可逐块补齐 |
-| Stage 4 | `SKILL.md` + `references/*.md` | LLM（概览/标签/命名） | 按 chunk 的 summary + 引用文件 |
-
-### 续跑时到底重跑哪一段
-
-| 命令 | 保留 | 重跑/补齐 |
-|------|------|-----------|
-| `--from-stage llm_chunking` | Stage 1 的 `full.md`、`peeling_cache/` | Stage 2 规划；内容未变的子树复用缓存 |
-| `--from-stage tree_merging` | Stage 2 的 base chunks、缓存 | 只补齐尚未完成的 Peeling 子树 |
-| `--from-stage pdf_conversion` / `--restart` | 无（会清 Stage 1 产物与缓存） | 从 PDF 解析开始全部重跑 |
-
-浏览器端的 `resume()` 语义相同：任务存在 OPFS `jobs/<jobId>/` 中；如果 Stage 1 未完成或 `full.md` / `input.md` 已丢失，`resume()` 会拒绝执行，需要重新上传原文件；Markdown 存在时可直接从 Stage 2 之后继续。CLI 任务可先通过「从磁盘导入任务」复制到浏览器再续跑。
-
-CLI 与 SDK 都会把输入的 `kind`、文件名和内容 SHA-256 写入 checkpoint。向已有输出目录/任务再次运行时：
-- 指纹一致才允许复用已有阶段；
-- 内容或输入名称变化会分别返回输入错误 / `JOB_INPUT_MISMATCH`，不会改动已有产物；
-- `--restart` / `run(..., { restart: true })` 才会清空并绑定新输入；
-- 缺少指纹的旧任务或旧产物必须显式 restart 后才能继续。
 
 ## 纯前端模式（SDK + 演示界面）
 
-除 Python CLI 外，项目提供 TypeScript SDK：流水线四阶段（分块 / 树剥离 / 技能生成）、PDF 校验、checkpoint 断点续传、文件存储（OPFS）、zip 导出**全部在浏览器内完成**。后端瘦身为纯代理，只做两件事：
+`@pdf2skill/sdk` 将四阶段流水线、PDF 校验/拆分/合并、OPFS 存储、checkpoint 断点续传与 ZIP 导出全部封装在浏览器端运行；服务端仅需提供一个持有 Key 的薄代理（本仓库的 `frontend/proxy_server.py` 或同接口服务），转发 `POST /api/llm/chat` 与 `/api/mineru/*`。
 
-1. **LLM 转发**（`POST /api/llm/chat`）——持有 API Key，Key 不进入浏览器
-2. **MinerU 转发**（`/api/mineru/*`）——官方 API 与自部署 Gradio 全部经代理访问
+> 运行环境要求：浏览器需处于 secure context（`https://` 或 `localhost`），以启用 OPFS 与 Web Crypto。
 
-SDK 不是纯静态即可用：需要部署一个持有 Key 的服务端代理（本仓库的 `frontend/proxy_server.py`，或按相同接口实现的服务），并通过 `backendBaseUrl` 指向它；同源部署时保持空字符串即可。浏览器需要 HTTPS 或 localhost（OPFS / Web Crypto 依赖 secure context）。
-
-### 在自己的前端项目中使用 SDK
-
-SDK 目前是 workspace 包（尚未发布到 npm）。先在本仓库构建，再从目标项目安装：
+### 在自有前端项目中集成 SDK
 
 ```bash
-# 1. 在本仓库构建
+# 1. 在本仓库构建 SDK
 npm run build
 
-# 2. 在目标项目安装（本地路径，或发布到私有 registry 后用包名）
+# 2. 在目标项目安装本地 workspace 包及 peer 依赖
 npm install /path/to/pdf2skill/packages/sdk jszip pdf-lib
 ```
 
@@ -359,99 +294,95 @@ import { Pdf2Skill } from '@pdf2skill/sdk';
 
 const pdf2skill = new Pdf2Skill({
   config: {
-    providers: { 'my-provider': { base_url: 'https://api.example.com/v1', api_key_env: 'MY_PROVIDER_API_KEY' } },
-    routers: { chunking: 'my-provider', peeling: 'my-provider', skillEngine: 'my-provider' },
+    backendBaseUrl: '', // 同源代理留空；跨域代理填写服务地址
+    providers: {
+      'my-provider': {
+        base_url: 'https://api.example.com/v1',
+        api_key_env: 'MY_PROVIDER_API_KEY',
+      },
+    },
+    routers: {
+      chunking: 'my-provider',
+      peeling: 'my-provider',
+      skillEngine: 'my-provider',
+    },
   },
 });
 
 pdf2skill.on('stage', (e) => console.log(e.stage, e.status, e.percent));
 pdf2skill.on('log', (msg) => console.log(msg));
 
-// 运行（PDF 或 Markdown 直接导入）
-const result = await pdf2skill.run({
-  kind: 'markdown',
-  file: new File([text], 'book.md', { type: 'text/markdown' }),
-  name: 'book.md',
-}, {
-  // 可选：指定输出名称（kebab-case），同时用作输出目录名与 SKILL.md 的 name 字段。
-  // 不传则从文件名自动派生；校验规则见 validateSkillName()。
-  outputName: 'my-book-notes',
-});
+// 1) 运行单文件（pdf 或 markdown）
+const result = await pdf2skill.run(
+  {
+    kind: 'markdown',
+    file: new File([text], 'book.md', { type: 'text/markdown' }),
+    name: 'book.md',
+  },
+  { outputName: 'my-book-notes' },
+);
 
-// 任务管理 / 输出浏览 / 导出
-const jobs = await pdf2skill.listJobs(); // completedStages + resumable
+// 2) 运行多 PDF Bundle（按数组顺序逐份解析并生成独立 merged.pdf）
+const bundleResult = await pdf2skill.run(
+  {
+    kind: 'pdf-bundle',
+    name: 'course-lectures',
+    files: [
+      { file: lecture1File, name: '01-intro.pdf' },
+      { file: lecture2File, name: '02-memory.pdf' },
+    ],
+  },
+  { outputName: 'course-lectures' },
+);
+
+// 3) 任务管理、断点续跑与导出
+const jobs = await pdf2skill.listJobs();
 const tree = await pdf2skill.listOutputTree(jobs[0].jobId);
-const zip = await pdf2skill.exportZip(jobs[0].jobId); // 整包输出 zip（保留 outputs/ 布局）
-const skill = await pdf2skill.exportSkillZip(jobs[0].jobId); // { blob, skillName }
-// skill.blob 下载文件名使用 SKILL.md 的 name；压缩包根目录直接是 SKILL.md + references/
+const fullZip = await pdf2skill.exportZip(jobs[0].jobId);               // 整包输出 ZIP
+const skillZip = await pdf2skill.exportSkillZip(jobs[0].jobId);         // { blob, skillName }
+const mergedPdf = await pdf2skill.exportMergedPdf(bundleResult.jobId);  // { blob, filename }
 
-// 不重新上传原文件，直接从已有任务的 checkpoint 继续
 if (jobs[0].resumable) {
   await pdf2skill.resume(jobs[0].jobId, { fromStage: 'tree_merging' });
 }
 
-// 把服务端 outputs/ 中的 CLI 任务导入 OPFS，再按 checkpoint 继续
+// 4) 将服务端 outputs/ 中的 CLI 任务导入浏览器 OPFS 续跑
 const resp = await fetch(`/api/jobs/${encodeURIComponent('my-book')}/bundle`);
-const imported = await pdf2skill.importJob(
-  'my-book',
-  new Uint8Array(await resp.arrayBuffer()),
-);
-console.log(imported.completedStages); // ['pdf_conversion', 'llm_chunking', ...]
+const imported = await pdf2skill.importJob('my-book', new Uint8Array(await resp.arrayBuffer()));
+console.log(imported.completedStages);
 ```
 
-代理服务的 `.env` 中需要有 `MY_PROVIDER_API_KEY`；浏览器只会把 Provider 名称发给代理。SDK 通过 `backendBaseUrl` 指向的代理调用 `/api/llm/chat` 与 `/api/mineru/*`，同源部署时留空即可；跨域部署时需同时配置代理的 CORS 与 Host 白名单。中断后重新运行同一文件（类型、文件名和内容均未变化）会自动从 checkpoint 续跑；内容变化需显式 `restart: true`，否则抛出 `JOB_INPUT_MISMATCH`。`abort()`、`resume()`、`importJob()`、`deleteJob()` 语义与 CLI 一致。`resume()` 只依赖 OPFS 中的 Stage 1 markdown，因此 `listJobs()` 用 `resumable` 标记哪些任务可以不再上传原文件直接继续。
-
-### SDK 测试
-
-```bash
-npm test   # vitest（分块 / 剥离与缓存 / 技能生成 / 流水线 / 输入指纹 / 任务导入 / 双 zip 导出 / 门面 / 命名校验 / 与 Python 录制回放逐字节对齐）
-```
+---
 
 ## 配置
 
-### .env vs settings.yaml
+### `.env` vs `config/settings.yaml`
 
-通过 Web 工作台设置 API Key 或点「保存配置」会自动写入对应文件；下表用于决定手动编辑时改哪个。
+在 Web 工作台设置 API Key 或点击「保存配置」时会自动写入对应文件；手动编辑时按职责区分：
 
-| 场景 | 改哪个 |
-|------|--------|
-| API 密钥 | .env |
-| 临时切换 Provider 或模型 | .env |
-| 项目长期默认配置 | settings.yaml |
-| 团队统一基线设置 | settings.yaml |
+| 场景 | 编辑文件 |
+|------|----------|
+| API 密钥（严禁提交至 Git） | `.env` |
+| 临时覆盖 Provider、模型或思考强度 | `.env` |
+| 项目长期默认配置 / 团队基线 | `config/settings.yaml` |
 
-### LLM Provider
+### LLM Provider 与路由
 
-项目使用 OpenAI Chat Completions 兼容格式调用 LLM，因此**任何提供 OpenAI 兼容 API 的服务均可接入**。用户应自行寻找 API 来源（官方平台、第三方中转站、自建代理等），然后在 `settings.yaml` 中添加 Provider 配置即可，无需改动任何 Python 代码。
+所有 LLM 调用均走 OpenAI Chat Completions 兼容接口，任意官方平台、中转站或本地 vLLM/Ollama 服务均可零代码接入。
 
-每个 Provider 需配置：
+每个 Provider 支持的字段：
 
 | 字段 | 说明 |
 |------|------|
 | `base_url` | OpenAI 兼容 API 地址（不含 `/chat/completions`） |
 | `api_key_env` | 存放 API Key 的环境变量名 |
-| `chunking_model` | Stage 2 使用的模型 |
-| `peeling_model` | Stage 3 使用的模型 |
-| `skill_engine_model` | Stage 4 使用的模型 |
-| `chunking_reasoning_effort` | Stage 2 的思考强度（可选，`reasoning_effort`） |
-| `peeling_reasoning_effort` | Stage 3 的思考强度（可选） |
-| `skill_engine_reasoning_effort` | Stage 4 的思考强度（可选） |
+| `chunking_model` / `peeling_model` / `skill_engine_model` | Stage 2 / 3 / 4 对应模型 |
+| `*_reasoning_effort` | 可选，OpenAI `reasoning_effort`（`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`；留空不发送） |
 
-**Provider 示例：**
-
-| Provider | base_url | api_key_env | 说明 |
-|----------|----------|-------------|------|
-| siliconflow | `https://api.siliconflow.cn/v1` | `SILICONFLOW_API_KEY` | SiliconFlow 官方平台 |
-| google | `https://generativelanguage.googleapis.com/v1beta/openai` | `GOOGLE_API_KEY` | Google Gemini API |
-| deepseek | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | DeepSeek 官方 API |
-
-> 上表仅为示例，`config/settings.yaml` 默认使用 siliconflow 路由；请替换为自己实际可用的 Provider。
-> 升级提示：默认配置只保留这三个公开示例，此前自定义的 Provider 需在配置页重新添加，或从 git 历史恢复。
-
-**添加新 Provider 示例：**
+**配置示例：**
 
 ```yaml
-# settings.yaml
+# config/settings.yaml
 llm:
   providers:
     my-provider:
@@ -460,7 +391,6 @@ llm:
       chunking_model: model-name-a
       peeling_model: model-name-b
       skill_engine_model: model-name-c
-      # 可选：OpenAI Chat Completions 的 reasoning_effort
       chunking_reasoning_effort: low
       peeling_reasoning_effort: high
       skill_engine_reasoning_effort: high
@@ -474,37 +404,10 @@ PEELING_PROVIDER="my-provider"
 SKILL_ENGINE_PROVIDER="my-provider"
 ```
 
-**Provider 路由**（三个阶段可独立选择不同 Provider）：
-
-| 环境变量 | 作用 |
-|----------|------|
-| `CHUNKING_PROVIDER` | Stage 2 使用的 Provider |
-| `PEELING_PROVIDER` | Stage 3 使用的 Provider |
-| `SKILL_ENGINE_PROVIDER` | Stage 4 使用的 Provider |
-
-**模型覆盖**（优先级从高到低）：
-
-1. `{STAGE}_MODEL` 环境变量（如 `CHUNKING_MODEL`）— 全局覆盖
-2. `settings.yaml` 中 `llm.providers.{provider}.{stage}_model`
-3. 缺失时报错
-
-**思考强度**（可选）：每个阶段可单独设置 OpenAI Chat Completions 的 `reasoning_effort`，内置预设为 `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`；留空表示不发送该字段（由 Provider/模型使用默认值）。不同模型支持的档位不同，不支持的档位会被 Provider 拒绝（HTTP 400）。Provider 的 `/models` 接口通常不返回该元数据，因此 Web 配置页直接提供上述预设。
-
-Python CLI 的覆盖优先级：
-
-1. `{STAGE}_REASONING_EFFORT` 环境变量（如 `PEELING_REASONING_EFFORT`）
-2. `{PROVIDER_NAME}_{STAGE}_REASONING_EFFORT` 环境变量（如 `GOOGLE_PEELING_REASONING_EFFORT`）
-3. `settings.yaml` 中 `llm.providers.{provider}.{stage}_reasoning_effort`
-4. 留空不发送
-
-**Provider 字段环境变量覆盖**：格式为 `{PROVIDER_NAME}_{FIELD}`（连字符转下划线）：
-
-```bash
-SILICONFLOW_BASE_URL="https://custom-proxy.example.com/v1"
-GOOGLE_CHUNKING_MODEL="gemini-2.0-flash"
-GOOGLE_PEELING_REASONING_EFFORT="high"
-LOCAL_VLLM_BASE_URL="http://192.168.1.100:8000/v1"
-```
+**环境变量覆盖优先级（高 → 低）**：
+- **模型**：`{STAGE}_MODEL` → `{PROVIDER_NAME}_{STAGE}_MODEL` → `settings.yaml`
+- **思考强度**：`{STAGE}_REASONING_EFFORT` → `{PROVIDER_NAME}_{STAGE}_REASONING_EFFORT` → `settings.yaml` → 不发送
+- **任意字段**：`{PROVIDER_NAME}_{FIELD}`（连字符转下划线，如 `SILICONFLOW_BASE_URL`、`LOCAL_VLLM_BASE_URL`）
 
 ### MinerU 配置
 
@@ -512,92 +415,96 @@ LOCAL_VLLM_BASE_URL="http://192.168.1.100:8000/v1"
 |--------|------|--------|
 | `MINERU_API_MODE` | `remote`（官方 API）或 `local`（本地 Gradio） | `remote` |
 | `MINERU_LANGUAGE` | 语言：`ch` / `en` / `east_slavic` | `ch` |
-| `MINERU_LOCAL_BASE_URL` | 本地 Gradio 地址（local 模式） | `http://localhost:7860` |
+| `MINERU_LOCAL_BASE_URL` | 本地 Gradio 服务地址 | `http://localhost:7860` |
 | `MINERU_REMOTE_UPLOAD_MODE` | 远程上传模式 | `file` |
-
-> Remote 模式需要 `MINERU_API_KEY`；Local 模式需先启动 MinerU Gradio 服务。
 
 ### PDF 处理参数
 
 | 变量名 | 说明 | 默认值 |
 |--------|------|--------|
-| `PDF_PAGE_LIMIT` | 单 PDF 最大页数 | 200 |
-| `CHUNK_MERGE_THRESHOLD` | 合并分片字符阈值 | 5000 |
-| `CHUNK_MIN_THRESHOLD` | 触发合并的最小字符长度 | 1000 |
-| `REQUEST_INTERVAL` | API 请求间隔（秒） | 1.0 |
+| `PDF_PAGE_LIMIT` | 单 PDF 拆分上限页数 | `200` |
+| `CHUNK_MERGE_THRESHOLD` | 合并分片字符阈值 | `5000` |
+| `CHUNK_MIN_THRESHOLD` | 碎片合并最小字符长度 | `1000` |
+| `REQUEST_INTERVAL` | API 请求间隔（秒） | `1.0` |
+
+---
 
 ## 输出结构
 
-下面以「每个任务一个目录」为例（Web 工作台和 `run_test.py` 默认如此）；`python main.py --output outputs` 会直接把 `outputs/` 当作当前任务目录。
-
-```
+```text
 outputs/
 └── book_name/
-    ├── .checkpoint.json        # 断点文件
-    ├── full.md                 # Stage 1 输出（Markdown 全文）
-    ├── full_chunks_original/   # Stage 2 原始分块
-    ├── full_chunks/            # Stage 3 剥离后分块
-    │   ├── chunks/
-    │   ├── chunks_index.json
-    │   └── tree.json
-    ├── peeling_cache/          # Peeling 子树缓存（内部状态，不打包进 zip）
-    └── generated_skills/       # Stage 4 技能文件
-        ├── SKILL.md            # 主索引
-        └── references/         # 各 chunk 参考
+    ├── .checkpoint.json        # 断点状态与输入 SHA-256 指纹
+    ├── full.md                 # Stage 1 解析结果（Markdown 全文）
+    ├── merged.pdf              # 多 PDF Bundle 独立生成的合并 PDF（不打入 ZIP）
+    ├── full_chunks_original/   # Stage 2 章级原始分块
+    ├── full_chunks/            # Stage 3 递归剥离产物
+    │   ├── chunks/             # 最终叶子 Markdown 文件
+    │   ├── chunks_index.json   # 文件、标题与 token 估算索引
+    │   └── tree.json           # 完整父子层级树
+    ├── peeling_cache/          # Peeling 子树哈希缓存（内部状态，不打包进 ZIP）
+    └── generated_skills/       # Stage 4 最终技能库
+        ├── SKILL.md            # 主索引（name + description + Overview + Reference Guide）
+        └── references/         # 各叶子 chunk 引用文件及 images/
 ```
+
+---
 
 ## 项目结构
 
-```
-main.py                  # CLI 入口 + run_pipeline()
-run_test.py              # 交互式测试入口
-config/
-  settings.yaml          # Provider / MinerU / PDF 参数
-  config.py              # 配置单例（双层合并：yaml + env）
-core/
-  pdf_processor.py       # Stage 1: MinerU remote/local
-  llm_chunker.py         # Stage 2: Chunking 语义分块
-  tree_merger.py         # Stage 3: Peeling TOC 剥离
-  skill_engine.py        # Stage 4: Skill Engine 技能生成
-  onboarding.py          # 首次运行引导向导
-frontend/
-  server.py              # 单入口：托管 packages/app/dist + 挂载代理 API（8501）
-  proxy_server.py        # 瘦代理后端（LLM / MinerU 转发；开发模式 8502）
-  job_bridge.py          # 磁盘 outputs/ 任务列表与打包（供浏览器导入 OPFS）
-packages/
-  sdk/                   # @pdf2skill/sdk：浏览器端流水线 SDK（Vite lib mode）
-    src/
-      pipeline.ts        # 四阶段编排（对应 main.py run_pipeline）
-      pdf2skill.ts       # Pdf2Skill 门面类
-      stages/            # llmChunker / treeMerger / peelCache / skillEngine
-      mineru/            # MinerU 客户端 + zip 解压（经代理）
-      storage/           # OPFS 封装 + checkpoint + importJob（磁盘任务导入）
-      export/zip.ts      # 整包 zip + 按 SKILL.md name 打包的 Skill zip
-    test/                # vitest 单测 + 与 Python 的录制回放对齐测试
-  app/                   # @pdf2skill/app：纯前端演示界面（Vite + TS，4 Tab）
-utils/
-  logger.py              # 日志 + PDF2SkillsException
-  llm_client.py          # OpenAI 兼容 LLM 客户端
-  retry_client.py        # 带重试的 HTTP 客户端
-  checkpoint.py          # 断点续传管理器
-prompts/                 # 各阶段 LLM 提示词模板
-tests/                   # pytest 测试（testpaths 已限定在此目录）
+```text
+pdf2skill/
+├── main.py                     # CLI 主入口 + run_pipeline()
+├── run_test.py                 # 交互式 CLI 入口
+├── GLOSSARY.md                 # 项目领域术语表
+├── config/
+│   ├── settings.yaml           # Provider / MinerU / PDF 默认配置
+│   └── config.py               # 双层配置合并单例（yaml + env）
+├── core/
+│   ├── pdf_processor.py        # Stage 1: MinerU remote / local
+│   ├── llm_chunker.py          # Stage 2: Chunking 语义分块
+│   ├── tree_merger.py          # Stage 3: Peeling TOC 剥离
+│   ├── skill_engine.py         # Stage 4: Skill Engine 技能生成
+│   └── onboarding.py           # CLI 首次运行引导向导
+├── frontend/
+│   ├── server.py               # 单入口服务：托管 packages/app/dist + /api/* 代理（8501）
+│   ├── proxy_server.py         # 瘦代理后端（LLM / MinerU 转发；开发模式 8502）
+│   └── job_bridge.py           # 磁盘 outputs/ 任务枚举与打包（供浏览器导入 OPFS）
+├── packages/
+│   ├── sdk/                    # @pdf2skill/sdk：浏览器端完整流水线 SDK（Vite lib）
+│   │   ├── src/                # pipeline / stages / mineru / pdf / storage / export
+│   │   └── test/               # Vitest 单测 + 与 Python 录制回放逐字节对齐测试
+│   └── app/                    # @pdf2skill/app：Swiss Blueprint Slate Web 工作台
+├── utils/                      # logger / llm_client / retry_client / checkpoint
+├── prompts/                    # 各阶段 LLM 提示词模板（自动同步至 SDK）
+├── docs/
+│   ├── assets/                 # 品牌 Logo SVG（明/暗色图标与横版 Lockup）
+│   └── adr/                    # 架构决策记录（ADR）
+└── tests/                      # Python pytest 测试套件
 ```
 
-## 测试
+---
+
+## 测试与开发文档
 
 ```bash
-# Python 单元测试（核心逻辑 + 代理安全 + 任务桥接 + 配置持久化 + 回归）
+# Python 单元测试（核心逻辑 / 代理安全 / 任务桥接 / 配置持久化 / 回归测试）
 python -m pytest tests -q
 
-# SDK 单元测试（vitest）
+# TypeScript SDK 单元测试（Vitest，含多 PDF Bundle、批量轮询、与 Python 对齐测试）
 npm test
 
-# 手工脚本（非 pytest 用例，需配置 .env，会调用真实 API）
+# 端到端真实 API 手工验证脚本（需配置 .env）
 python tests/test_e2e_real.py
 python tests/test_mineru_stage.py
 ```
 
+延伸文档：
+- 术语定义：[GLOSSARY.md](GLOSSARY.md)
+- 多 PDF 打包架构决策：[docs/adr/0001-per-pdf-parsing-with-separate-merged-pdf.md](docs/adr/0001-per-pdf-parsing-with-separate-merged-pdf.md)
+
+---
+
 ## 许可证
 
-[MIT](LICENSE)
+本项目基于 [MIT License](LICENSE) 开源。

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>pdf2skill 工作台</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M2.5 1.5h7.6L13.5 4.9V14a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 14z' fill='%232563eb'/%3E%3Cpath d='M10.1 1.5v3.4h3.4z' fill='%23bfdbfe'/%3E%3Crect x='5' y='7' width='6' height='1.4' rx='0.7' fill='white'/%3E%3Crect x='5' y='10' width='4' height='1.4' rx='0.7' fill='white'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cpath d='M6 42.5L32 52L58 42.5V48.5L32 58L6 48.5V42.5Z' fill='%23111315'/%3E%3Cpath d='M32 47.5V20M32 39H13V28M32 33.5H51V28' stroke='%231e40af' stroke-width='4.5' stroke-linecap='square' stroke-linejoin='miter'/%3E%3Crect x='6' y='14' width='14' height='14' rx='2' fill='%231e40af'/%3E%3Crect x='25' y='6' width='14' height='14' rx='2' fill='%231e40af'/%3E%3Crect x='44' y='14' width='14' height='14' rx='2' fill='%233b82f6'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -12,7 +12,13 @@
 <!-- ── Top nav: brand + tabs + backend health, one line ─────────── -->
 <nav class="top-nav">
   <div class="wordmark">
-    <span class="mark"></span>
+    <svg class="mark" viewBox="0 0 64 64" width="24" height="24" fill="none" aria-hidden="true">
+      <path d="M6 42.5L32 52L58 42.5V48.5L32 58L6 48.5V42.5Z" fill="#111315"/>
+      <path d="M32 47.5V20M32 39H13V28M32 33.5H51V28" stroke="#1e40af" stroke-width="4.5" stroke-linecap="square" stroke-linejoin="miter"/>
+      <rect x="6" y="14" width="14" height="14" rx="2" fill="#1e40af"/>
+      <rect x="25" y="6" width="14" height="14" rx="2" fill="#1e40af"/>
+      <rect x="44" y="14" width="14" height="14" rx="2" fill="#3b82f6"/>
+    </svg>
     <span class="brand">pdf<span class="brand-accent">2</span>skill</span>
     <span class="brand-sub">纯前端流水线</span>
   </div>

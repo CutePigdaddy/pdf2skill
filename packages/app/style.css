@@ -151,37 +151,12 @@ i[class^='ph ']::before { font-size: inherit; }
   gap: 10px;
   flex-shrink: 0;
 }
-/* brand mark: a blue document with a folded corner and two content lines */
+/* brand mark: Swiss Blueprint open codex sprouting a 3-node knowledge tree */
 .mark {
-  width: 22px;
-  height: 22px;
-  background: var(--primary);
-  clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 0 100%);
-  position: relative;
+  width: 24px;
+  height: 24px;
+  display: block;
   flex-shrink: 0;
-}
-.mark::before {
-  /* the lighter fold flap behind the cut corner */
-  content: '';
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: 7px;
-  height: 7px;
-  background: var(--primary-soft);
-  clip-path: polygon(0 0, 100% 100%, 0 100%);
-}
-.mark::after {
-  /* two content lines */
-  content: '';
-  position: absolute;
-  left: 5px;
-  top: 8px;
-  width: 11px;
-  height: 2px;
-  border-radius: 1px;
-  background: #fff;
-  box-shadow: 0 4px 0 #fff;
 }
 .brand {
   font-family: var(--font-code);
