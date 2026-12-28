@@ -8,13 +8,64 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from tqdm import tqdm
 from utils.logger import logger, LLMParsingError
-from utils.llm_client import LLMClient
-from utils.retry_client import NetworkError, RateLimitError, LLMConnectionError
+from utils.llm_client import LLMClient, LLMContentFilterError
+from utils.retry_client import NetworkError, RateLimitError, LLMConnectionError, ServerError
+from utils.yaml_util import format_yaml_scalar
 from config.config import config
 from Levenshtein import distance as levenshtein_distance
 
 # Bump when the peel prompt or split algorithm changes.
-PEEL_CACHE_VERSION = 1
+PEEL_CACHE_VERSION = 2
+
+# Numbered list items / exercise prompts that MinerU renders as headers but
+# which are sub-items, not sections ("1. 间接引用坏指针", "1.原码表示法",
+# "(1) …", "2）…", "①…").
+_SUBITEM_HEADER_RE = re.compile(
+    r'^(?:\d+[\.、．](?!\d)|[\(（]\d+[\)）]|\d+[）)]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮])'
+)
+_SECTION_NUM_RE = re.compile(r'^\*?(\d+(?:\.\d+)+)')
+_CHAPTER_RE = re.compile(
+    r'^(?:第\s*[\d一二三四五六七八九十百零〇两]+\s*章|chapter\s+\d+)',
+    re.IGNORECASE,
+)
+_BARE_CHAPTER_RE = re.compile(
+    r'^(?:第\s*[\d一二三四五六七八九十百零〇两]+\s*章|chapter\s+\d+)\s*$',
+    re.IGNORECASE,
+)
+# Sidebar callouts MinerU renders as headers; matched exactly or with a trailing
+# colon so real named sections (习题 / 本章小结 / 参考文献) are never dropped.
+_CALLOUT_LABELS = ('小贴士', '注意', '提示')
+# Non-section headings MinerU sometimes emits as ATX headers: numbered
+# exercises/theorems/examples, bullet points, code addresses, bare page
+# numbers, and inline formulas.
+_NOISE_HEADER_RE = re.compile(
+    r'^(?:'
+    r'(?:exercise|theorem|principle|lemma|corollary|definition|example|problem|proposition|figure|fig\.?|table|algorithm|listing)\s+(?:[a-z]\.?)?\d'
+    r'|例(?:题)?\s*\d'
+    r'|习题\s*\d'
+    r'|(?:证明|解答|答案)\s*[:：.．]?$'
+    r'|[-–—•·●▪]\s'
+    r'|[0-9a-f]{6,}:\s'
+    r'|\d+\s*$'
+    r')',
+    re.IGNORECASE,
+)
+_TITLE_MAX_SECTIONS = 4
+_TITLE_MAX_CHARS = 120
+
+
+def _is_noise_header(text: str) -> bool:
+    return bool(_NOISE_HEADER_RE.match(text)) or ' = ' in text or '＝' in text
+
+
+def _cap_title(sections: list[str]) -> str:
+    kept: list[str] = []
+    for section in sections:
+        candidate = ' & '.join(kept + [section])
+        if kept and (len(kept) >= _TITLE_MAX_SECTIONS or len(candidate) > _TITLE_MAX_CHARS):
+            return ' & '.join(kept) + ' …'
+        kept.append(section)
+    return ' & '.join(kept)
 
 @dataclass
 class ChunkNode:
@@ -281,6 +332,140 @@ class TreeMerger:
         """Locate a sub-header anchor in the text; -1 when unusable."""
         return self.find_anchor_match(content, anchor)[0]
 
+    @staticmethod
+    def _normalize_header(text: str) -> str:
+        return text.replace('\\*', '*').strip()
+
+    @staticmethod
+    def _extract_headers(content: str) -> list[str]:
+        """ATX headers outside fenced code blocks.
+
+        Hash-prefixed lines inside ``` / ~~~ fences are code comments, not
+        section headings; treating them as titles hides the real sections.
+        Parity: packages/sdk/src/stages/treeMerger.ts::extractHeaders.
+        """
+        headers: list[str] = []
+        fence_char = ''
+        fence_len = 0
+        for raw_line in content.split('\n'):
+            line = raw_line[:-1] if raw_line.endswith('\r') else raw_line
+            if fence_char:
+                stripped = line.lstrip(' ')
+                if len(line) - len(stripped) <= 3:
+                    n = 0
+                    while n < len(stripped) and stripped[n] == fence_char:
+                        n += 1
+                    if n >= fence_len and stripped[n:].strip(' \t') == '':
+                        fence_char = ''
+                        fence_len = 0
+                continue
+            fence = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
+            if fence:
+                fence_char = fence.group(1)[0]
+                fence_len = len(fence.group(1))
+                continue
+            match = re.match(r'^#+[ \t]+(.+)$', line)
+            if match:
+                headers.append(match.group(1))
+        return headers
+
+    @staticmethod
+    def _merge_titles(existing: str, incoming: str) -> str:
+        """Append incoming title sections not already named in existing."""
+        parts = existing.split(' & ')
+        for part in incoming.split(' & '):
+            if part and part not in parts:
+                parts.append(part)
+        return ' & '.join(parts)
+
+    @classmethod
+    def _section_depth(cls, text: str) -> int:
+        """Heading depth from its section number: 第N章=1, N.M=2, N.M.K=3.
+        Unnumbered named sections (习题 / 本章小结) count as section level 2."""
+        if _CHAPTER_RE.match(text):
+            return 1
+        match = _SECTION_NUM_RE.match(text)
+        if match:
+            return match.group(1).count('.') + 1
+        return 2
+
+    @staticmethod
+    def _is_callout_header(text: str) -> bool:
+        return any(
+            text == label or text.startswith(label + '：') or text.startswith(label + ':')
+            for label in _CALLOUT_LABELS
+        )
+
+    def _derive_title(self, sub_content: str, parent_title: str) -> str | None:
+        """Title naming the top-level sections this segment actually covers.
+
+        Returns None when the segment has no section headers (caller falls
+        back to the LLM suggestion / "(Part N)"). Numbered sub-items are
+        filtered out so they never pollute the title, and a leading header
+        duplicating the parent title is skipped so the first sub-chunk isn't
+        labelled with the whole chapter name.
+        """
+        headers = self._extract_headers(sub_content)
+        sections = [self._normalize_header(h) for h in headers]
+        sections = [
+            h for h in sections
+            if h
+            and not _SUBITEM_HEADER_RE.match(h)
+            and not self._is_callout_header(h)
+            and not _is_noise_header(h)
+        ]
+        sections = list(dict.fromkeys(sections))
+
+        # Promote a bare chapter marker + following unnumbered header
+        # ("# 第1章" / "# 二进制编码") into one chapter label.
+        entries: list[tuple[str, str]] = []
+        idx = 0
+        while idx < len(sections):
+            header = sections[idx]
+            if (
+                _BARE_CHAPTER_RE.match(header)
+                and idx + 1 < len(sections)
+                and self._section_depth(sections[idx + 1]) == 2
+                and not _SECTION_NUM_RE.match(sections[idx + 1])
+            ):
+                entries.append((f"{header} {sections[idx + 1]}", header))
+                idx += 2
+                continue
+            entries.append((header, header))
+            idx += 1
+
+        seen_labels: set[str] = set()
+        deduped: list[tuple[str, str]] = []
+        for entry in entries:
+            if entry[0] not in seen_labels:
+                seen_labels.add(entry[0])
+                deduped.append(entry)
+        entries = deduped
+
+        parent = self._normalize_header(parent_title)
+        while entries and entries[0][0] == parent:
+            entries.pop(0)
+        if not entries:
+            return None
+        depths = [self._section_depth(src) for _, src in entries]
+        shallowest = min(depths)
+        keep = {
+            i for i, depth in enumerate(depths)
+            if depth == shallowest or (shallowest == 1 and depth == 2)
+        }
+        keep.add(0)
+        return _cap_title([entries[i][0] for i in sorted(keep)])
+
+    def _child_line_range(self, parent: ChunkNode, start_pos: int, end_pos: int) -> tuple[int, int]:
+        """Map a [start_pos, end_pos) character span back to source line numbers."""
+        content = parent.content
+        start_line = parent.start_line + content[:start_pos].count('\n')
+        if end_pos >= len(content):
+            end_line = parent.end_line
+        else:
+            end_line = parent.start_line + content[:max(end_pos - 1, start_pos)].count('\n')
+        return start_line, max(end_line, start_line)
+
     def recursive_peel(self, chunk: ChunkNode, current_iteration: int = 2) -> list[ChunkNode]:
         """Recursively split a ChunkNode if it exceeds token limits.
 
@@ -406,12 +591,15 @@ Return ONLY the JSON object. No prose."""
 
             anchors = result.get("anchors", [])
 
+        except LLMContentFilterError:
+            raise
         except (
             json.JSONDecodeError,
             LLMParsingError,
             LLMConnectionError,
             NetworkError,
             RateLimitError,
+            ServerError,
             ValueError,
             requests.RequestException,
         ) as e:
@@ -468,32 +656,37 @@ Return ONLY the JSON object. No prose."""
 
         raw_child_chunks = []
         for i in range(len(split_positions) - 1):
-            start_pos = split_positions[i]
-            end_pos = split_positions[i + 1]
-
-            sub_content = chunk.content[start_pos:end_pos].strip()
+            raw_start = split_positions[i]
+            raw_end = split_positions[i + 1]
+            raw = chunk.content[raw_start:raw_end]
+            sub_content = raw.strip()
             if not sub_content:
                 continue
-            
-            # Initial title fallback
-            title = suggested_titles[i] if (i < len(suggested_titles) and suggested_titles[i]) else f"{chunk.title} (Part {i + 1})"
-            
-            # Refine title if multiple headers are present and LLM title is generic
-            headers = re.findall(r'^#+\s+(.+)$', sub_content, re.MULTILINE)
-            if headers:
-                if len(headers) == 1:
-                    title = headers[0]
-                elif len(headers) > 1 and (not suggested_titles[i] or "Part" in title):
-                    title = f"{headers[0]} & {headers[-1]}"
-            
+            # Map to the trimmed source span so child line ranges and merged
+            # content stay exact slices of the parent text.
+            start_pos = raw_start + (len(raw) - len(raw.lstrip()))
+            end_pos = start_pos + len(sub_content)
+
+            # Prefer the section headers actually present in this segment over
+            # the LLM suggestion: a wrong-but-present suggestion otherwise wins
+            # and the title lands one section ahead of the content.
+            derived = self._derive_title(sub_content, chunk.title)
+            title = derived or (
+                suggested_titles[i] if (i < len(suggested_titles) and suggested_titles[i])
+                else f"{chunk.title} (Part {i + 1})"
+            )
+
             raw_child_chunks.append({
                 "content": sub_content,
-                "title": title
+                "title": title,
+                "start_pos": start_pos,
+                "end_pos": end_pos,
             })
 
         # Tiny Chunk Auto-Merging
         min_threshold = self.chunk_min_threshold
         child_chunks = []
+        child_spans: list[tuple[int, int]] = []
         
         i = 0
         while i < len(raw_child_chunks):
@@ -505,34 +698,37 @@ Return ONLY the JSON object. No prose."""
                 if i + 1 < len(raw_child_chunks):
                     next_chunk = raw_child_chunks[i+1]
                     logger.debug(f"    Merging small chunk '{current['title']}' ({len(current['content'])} chars) with next chunk.")
-                    next_chunk["content"] = current["content"] + "\n\n" + next_chunk["content"]
-                    # Update next title if it's a simple part titration
-                    if " & " not in next_chunk["title"]:
-                        next_chunk["title"] = f"{current['title']} & {next_chunk['title']}"
+                    next_chunk["start_pos"] = current["start_pos"]
+                    next_chunk["content"] = chunk.content[next_chunk["start_pos"]:next_chunk["end_pos"]]
+                    next_chunk["title"] = self._merge_titles(current["title"], next_chunk["title"])
                     i += 1
                     continue
                 # Merge with PREVIOUS if no next
                 elif child_chunks:
                     prev_chunk = child_chunks[-1]
+                    prev_start = child_spans[-1][0]
                     logger.debug(f"    Merging small trailing chunk '{current['title']}' ({len(current['content'])} chars) with previous chunk.")
-                    prev_chunk.content += "\n\n" + current["content"]
-                    if " & " not in prev_chunk.title:
-                        prev_chunk.title = f"{prev_chunk.title} & {current['title']}"
+                    prev_chunk.content = chunk.content[prev_start:current["end_pos"]]
+                    child_spans[-1] = (prev_start, current["end_pos"])
+                    prev_chunk.end_line = self._child_line_range(chunk, prev_start, current["end_pos"])[1]
+                    prev_chunk.title = self._merge_titles(prev_chunk.title, current["title"])
                     i += 1
                     continue
 
             # Create the actual ChunkNode
+            child_start, child_end = self._child_line_range(chunk, current["start_pos"], current["end_pos"])
             child = ChunkNode(
                 id=self._generate_chunk_id(),
                 title=current["title"],
                 parent_path=chunk.parent_path + [chunk.title],
                 content=current["content"],
-                start_line=chunk.start_line,
-                end_line=chunk.end_line,
+                start_line=child_start,
+                end_line=child_end,
                 iteration=current_iteration,
                 is_atomic=False # Default to false, let recursion or build_and_merge handle it
             )
             child_chunks.append(child)
+            child_spans.append((current["start_pos"], current["end_pos"]))
             i += 1
 
         final_chunks = []
@@ -644,8 +840,8 @@ Return ONLY the JSON object. No prose."""
             path_str = " > ".join(chunk.parent_path) if chunk.parent_path else "Root"
             metadata = f"""---
 id: {chunk.id}
-title: {chunk.title}
-parent_path: {path_str}
+title: {format_yaml_scalar(chunk.title)}
+parent_path: {format_yaml_scalar(path_str)}
 start_line: {chunk.start_line}
 end_line: {chunk.end_line}
 iteration: {chunk.iteration}

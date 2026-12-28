@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { TreeMerger, ChunkNode } from '../src/stages/treeMerger';
 import type { LlmTransport } from '../src/stages/llmTransport';
 import { mockOpfsRoot, type MockDirHandle } from './helpers/mockOpfs';
-import { ensureDir, readText, listDir } from '../src/storage/opfs';
+import { ensureDir, readText, listDir, writeText } from '../src/storage/opfs';
+import { peelCacheKey } from '../src/stages/peelCache';
 
 function mockLlm(handler: (prompt: string) => string): LlmTransport & { prompts: string[] } {
   const prompts: string[] = [];
@@ -209,7 +212,7 @@ describe('recursivePeel', () => {
     expect(node.isAtomic).toBe(true);
   });
 
-  it('refines titles from headers when LLM title is generic', async () => {
+  it('derives titles from content headers', async () => {
     const h1 = '# First Header\n\n' + 'a'.repeat(3000);
     const h2 = '# Second Header\n\n' + 'b'.repeat(3000);
     const content = h1 + h2;
@@ -223,7 +226,6 @@ describe('recursivePeel', () => {
     const node = new ChunkNode('chunk_0001', 'Chapter', [], content, 1, 100, 1);
     await merger.recursivePeel(node);
     expect(node.children[0].title).toBe('First Header');
-    // second child: generic "Part" title + 1 header -> header title
     expect(node.children[1].title).toBe('Second Header');
   });
 
@@ -361,6 +363,37 @@ describe('peeling cache', () => {
     expect(llm2.prompts.length).toBe(1);
     expect(merger2.cacheHits).toBe(0);
   });
+
+  it('ignores cache entries written by an older peel version', async () => {
+    const jobRoot = mockOpfsRoot();
+    const cacheDir = await ensureDir(jobRoot, 'peeling_cache');
+    const content = 'x'.repeat(60000);
+    const config = {
+      chunkMaxTokens: 1000,
+      chunkMaxIterations: 5,
+      chunkAnchorLength: 30,
+      chunkMinThreshold: 1,
+    };
+    const key = await peelCacheKey({
+      content,
+      title: 'Big',
+      parentPath: [],
+      startLine: 0,
+      endLine: 0,
+      iteration: 2,
+      config,
+    });
+    await writeText(cacheDir, `${key}.json`, JSON.stringify({ version: 1, node: { id: 'stale' } }));
+
+    const llm = mockLlm(() => JSON.stringify({ anchors: [], is_atomic: false }));
+    const merger = new TreeMerger(llm, { config, cacheDir });
+    const node = new ChunkNode('chunk_0001', 'Big', [], content, 0, 0, 1);
+    await merger.recursivePeel(node);
+
+    expect(llm.prompts.length).toBe(1);
+    expect(merger.cacheHits).toBe(0);
+    expect(merger.cacheWrites).toBe(1);
+  });
 });
 
 describe('buildAndMerge and persistence', () => {
@@ -421,6 +454,23 @@ tokens: ~${merger.estimateTokens(content)}
 
 ${content}`;
     expect(md).toBe(expected);
+  });
+
+  it('quotes unsafe YAML scalars in chunk frontmatter', async () => {
+    const llm = mockLlm(() => '""');
+    const merger = new TreeMerger(llm);
+    const root = new ChunkNode('master', 'Document', []);
+    root.children.push(
+      new ChunkNode('chunk_0001', '*7.6 注意: 边界', ['Part: One', '*2'], 'body', 1, 1, 2),
+    );
+    const jobRoot = mockOpfsRoot() as unknown as MockDirHandle;
+    const outDir = await ensureDir(jobRoot as never, 'full_chunks');
+    await merger.saveResults(outDir, root);
+
+    const chunksDir = await (outDir as unknown as MockDirHandle).getDirectoryHandle('chunks');
+    const md = await readText(chunksDir, 'chunk_0001.md');
+    expect(md).toContain("title: '*7.6 注意: 边界'");
+    expect(md).toContain("parent_path: 'Part: One > *2'");
   });
 
   it('saveOriginalChunks writes chunk_NNNN.md with iteration 1', async () => {
@@ -511,4 +561,370 @@ describe('ChunkNode serialization', () => {
     expect(restored.children[0].isAtomic).toBe(true);
     expect(restored.toDict()).toEqual(dict);
   });
+});
+
+describe('deriveTitle from section headers', () => {
+  const merger = new TreeMerger(mockLlm(() => ''));
+
+  it('names all top-level sections of a multi-section chunk', () => {
+    const content =
+      '## 7.6 实例:Intel Core i7+Linux 存储系统\n正文\n' +
+      '## 7.6.1 层次化结构\n正文\n' +
+      '## 7.7 堆区动态分配\n正文\n' +
+      '## 7.7.3 隐式动态分配\n正文';
+    expect(merger.deriveTitle(content, '第 7 章 虚拟存储器')).toBe(
+      '7.6 实例:Intel Core i7+Linux 存储系统 & 7.7 堆区动态分配',
+    );
+  });
+
+  it('does not fuse numbered sub-items into the title', () => {
+    const content =
+      '## 7.7.4 与存储访问相关的常见错误\n正文\n' +
+      '## 1. 间接引用坏指针\n正文\n' +
+      '## 10. 忘记释放已分配块而造成内存泄漏\n正文';
+    expect(merger.deriveTitle(content, '7.7 堆区动态分配')).toBe('7.7.4 与存储访问相关的常见错误');
+  });
+
+  it('skips a leading header duplicating the parent title', () => {
+    const content = '## 第 7 章 虚拟存储器\n正文\n## 7.1 虚拟存储器概述\n正文';
+    expect(merger.deriveTitle(content, '第 7 章 虚拟存储器')).toBe('7.1 虚拟存储器概述');
+  });
+
+  it('joins named sections into the span', () => {
+    const content = '## 7.8 本章小结\n正文\n## 习题\n正文\n## 1. 给出以下概念的解释说明。\n正文';
+    expect(merger.deriveTitle(content, '第 7 章 虚拟存储器')).toBe('7.8 本章小结 & 习题');
+  });
+
+  it('returns null when there are no headers', () => {
+    expect(merger.deriveTitle('plain paragraph with no headers', 'X')).toBeNull();
+  });
+
+  it('returns null when only sub-items are present', () => {
+    const content = '## 1. 间接引用坏指针\n正文\n## 2. 对堆中未初始化变量进行读操作\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBeNull();
+  });
+
+  it('unescapes a leading asterisk', () => {
+    const content = '## \\*7.6 实例:Intel Core i7\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('*7.6 实例:Intel Core i7');
+  });
+
+  it('excludes sidebar callouts from the title', () => {
+    const content = '## 7.1 虚拟存储器概述\n正文\n## 小贴士\n正文';
+    expect(merger.deriveTitle(content, '第 7 章 虚拟存储器')).toBe('7.1 虚拟存储器概述');
+  });
+
+  it('excludes callouts with a trailing colon', () => {
+    const content = '## 7.1 概述\n正文\n## 注意：边界情况\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('7.1 概述');
+  });
+
+  it('keeps real named sections (not callouts)', () => {
+    const content = '## 本章小结\n正文\n## 习题\n正文\n## 参考文献\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('本章小结 & 习题 & 参考文献');
+  });
+
+  it('ignores hash lines inside fenced code blocks', () => {
+    const content = '```awk\n# define N 1000\n```\n## 7.6.1 层次化结构\n正文';
+    expect(merger.deriveTitle(content, '第 7 章 虚拟存储器')).toBe('7.6.1 层次化结构');
+  });
+
+  it('returns null when only fenced code lines start with #', () => {
+    const content = '```awk\n# define N 1000\n```\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBeNull();
+  });
+
+  it('ignores tilde-fenced blocks', () => {
+    const content = '~~~python\n## 7.9 fake heading\n~~~\n## 7.1 概述\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('7.1 概述');
+  });
+
+  it('deduplicates repeated headers', () => {
+    const content = '## 7.7 堆区动态分配\n正文\n## 7.7 堆区动态分配\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('7.7 堆区动态分配');
+  });
+
+  it('does not treat a bare hash line as a header', () => {
+    const content = '#\n正文\n## 7.8 本章小结\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('7.8 本章小结');
+  });
+
+  it('handles CRLF headers', () => {
+    const content = '## 7.6 A\r\n正文\r\n## 7.7 B\r\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('7.6 A & 7.7 B');
+  });
+
+  it('filters subitems without space and with fullwidth paren', () => {
+    const content =
+      '## 7.7.4 与存储访问相关的常见错误\n正文\n' +
+      '## 1.间接引用坏指针\n正文\n' +
+      '## 2）调用系统调用处理函数\n正文';
+    expect(merger.deriveTitle(content, '7.7 堆区动态分配')).toBe('7.7.4 与存储访问相关的常见错误');
+  });
+
+  it('treats Chinese-numeral and English chapter headings as depth one', () => {
+    expect(merger.deriveTitle('## 第七章 图论\n正文\n## 7.1 基本概念\n正文', 'X')).toBe(
+      '第七章 图论 & 7.1 基本概念',
+    );
+    expect(merger.deriveTitle('## CHAPTER 2 Cryptography\n正文\n## 2.1 数论\n正文', 'X')).toBe(
+      'CHAPTER 2 Cryptography & 2.1 数论',
+    );
+  });
+
+  it('combines a bare chapter header with the following chapter name', () => {
+    const content = '## 第1章\n正文\n## 二进制编码\n正文\n## 1.1 计算机系统概述\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('第1章 二进制编码 & 1.1 计算机系统概述');
+  });
+
+  it('keeps a leading deeper section alongside shallower sections', () => {
+    const content =
+      '## 7.5.2 线性地址到物理地址的转换\n正文\n' +
+      '## \\*7.6 实例\n正文\n' +
+      '## 7.6.1 层次化结构\n正文\n' +
+      '## \\*7.7 堆区动态分配\n正文';
+    expect(merger.deriveTitle(content, '第 7 章 虚拟存储器')).toBe(
+      '7.5.2 线性地址到物理地址的转换 & *7.6 实例 & *7.7 堆区动态分配',
+    );
+  });
+
+  it('filters noisy non-section headers', () => {
+    const content =
+      '## 6.3 欧拉图\n正文\n' +
+      '## Exercise 6.3-1\n正文\n' +
+      '## Theorem 6.10\n正文\n' +
+      '## Principle 1.1 (Sum Principle)\n正文\n' +
+      '## 例 2.30 计算\n正文\n' +
+      '## 80483d2: 89 85 a0 fe ff ff mov\n正文\n' +
+      '## - 保留多少附加位才能保证运算的精度？\n正文\n' +
+      '## 执行时间的归一化值 = X / Y\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('6.3 欧拉图');
+  });
+
+  it('returns null when only noisy headers are present', () => {
+    const content = '## Exercise 1.1-1\n正文\n## 例 2.30 计算\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBeNull();
+  });
+
+  it('caps the title by section count and length', () => {
+    const content = '## 1.1 甲\n## 1.2 乙\n## 1.3 丙\n## 1.4 丁\n## 1.5 戊\n正文';
+    expect(merger.deriveTitle(content, 'X')).toBe('1.1 甲 & 1.2 乙 & 1.3 丙 & 1.4 丁 …');
+    const longContent = '## 1.1 ' + 'a'.repeat(60) + '\n正文\n## 1.2 ' + 'b'.repeat(60) + '\n正文';
+    expect(merger.deriveTitle(longContent, 'X')).toBe('1.1 ' + 'a'.repeat(60) + ' …');
+  });
+
+  it('parses fullwidth digits like Python unicode \\d', () => {
+    expect(merger.deriveTitle('## １. 题目\n正文', 'X')).toBeNull();
+    expect(merger.deriveTitle('## 第７章 导论\n正文\n## 7.1 小节\n正文', 'X')).toBe(
+      '第７章 导论 & 7.1 小节',
+    );
+    expect(merger.deriveTitle('## ７.８ 二级\n正文\n## ７.８.９ 三级\n正文', 'X')).toBe('７.８ 二级');
+  });
+});
+
+describe('title and line-range metadata', () => {
+  it('content section title overrides a wrong LLM suggestion', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [
+          { anchor: '## 7.5.2 线性地址到物理地址的转换', description: '', suggested_title: 'Core i7 Address Translation' },
+        ],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1 });
+    const content =
+      '## 7.4 存储保护机制\n' + 'x'.repeat(1500) + '\n' +
+      '## 7.5.2 线性地址到物理地址的转换\n' + 'y'.repeat(1500) + '\n' +
+      '## 1. 控制寄存器\n' + 'z'.repeat(1500);
+    const node = new ChunkNode('chunk_0001', '第 7 章 虚拟存储器', [], content, 100, 105, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(2);
+    expect(node.children[1].title).toBe('7.5.2 线性地址到物理地址的转换');
+  });
+
+  it('children get distinct nested line ranges', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [{ anchor: '## 7.7 Section B', description: '', suggested_title: 'Title B' }],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1 });
+    const content = '## 7.6 Section A\n' + 'a'.repeat(1500) + '\n## 7.7 Section B\n' + 'b'.repeat(1500);
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 100, 103, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(2);
+    expect([node.children[0].startLine, node.children[0].endLine]).toEqual([100, 101]);
+    expect([node.children[1].startLine, node.children[1].endLine]).toEqual([102, 103]);
+  });
+
+  it('merged child line range spans both segments', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [
+          { anchor: '## 7.7 B', description: '', suggested_title: 'B' },
+          { anchor: '## 7.8 C', description: '', suggested_title: 'C' },
+        ],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1000 });
+    const content =
+      '## 7.6 A\n' + 'a'.repeat(1500) + '\n' +
+      '## 7.7 B\n' + 'b'.repeat(1500) + '\n' +
+      '## 7.8 C\n' + 'c'.repeat(50);
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 100, 105, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(2);
+    expect([node.children[0].startLine, node.children[0].endLine]).toEqual([100, 101]);
+    expect([node.children[1].startLine, node.children[1].endLine]).toEqual([102, 105]);
+  });
+
+  it('tiny lead-in merged into a multi-section chunk keeps its title', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [{ anchor: '## 7.7 B', description: '', suggested_title: 'B' }],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1000 });
+    const content =
+      '## 7.6 A\n短\n' +
+      '## 7.7 B\n' + 'b'.repeat(2200) + '\n' +
+      '## 7.8 C\n' + 'c'.repeat(200);
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 100, 105, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(1);
+    expect([node.children[0].startLine, node.children[0].endLine]).toEqual([100, 105]);
+    expect(node.children[0].title).toBe('7.6 A & 7.7 B & 7.8 C');
+  });
+
+  it('tiny tail merged into a multi-section chunk keeps its title', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [
+          { anchor: '## 7.7 B', description: '', suggested_title: 'B' },
+          { anchor: '## 7.9 D', description: '', suggested_title: 'D' },
+        ],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1000 });
+    const content =
+      '## 7.6 A\n' + 'a'.repeat(1500) + '\n' +
+      '## 7.7 B\n' + 'b'.repeat(2200) + '\n' +
+      '## 7.8 C\n' + 'c'.repeat(200) + '\n' +
+      '## 7.9 D\n短';
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 100, 107, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(2);
+    expect(node.children[1].title).toBe('7.7 B & 7.8 C & 7.9 D');
+  });
+
+  it('maps leading blank lines out of the child start line', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [{ anchor: '## 7.7 B', description: '', suggested_title: 'B' }],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1 });
+    const content = '\n\n## 7.6 A\n' + 'a'.repeat(1500) + '\n## 7.7 B\n' + 'b'.repeat(1500);
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 10, 15, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(2);
+    expect([node.children[0].startLine, node.children[0].endLine]).toEqual([12, 13]);
+    expect([node.children[1].startLine, node.children[1].endLine]).toEqual([14, 15]);
+  });
+
+  it('merged child content preserves the original source slice', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [
+          { anchor: '## 7.7 B', description: '', suggested_title: 'B' },
+          { anchor: '## 7.8 C', description: '', suggested_title: 'C' },
+        ],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1000 });
+    const content =
+      '## 7.6 A\n' + 'a'.repeat(1500) + '\n' +
+      '## 7.7 B\n' + 'b'.repeat(1500) + '\n' +
+      '## 7.8 C\n' + 'c'.repeat(50);
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 100, 105, 1);
+    await merger.recursivePeel(node);
+    expect(node.children[1].content).toBe('## 7.7 B\n' + 'b'.repeat(1500) + '\n## 7.8 C\n' + 'c'.repeat(50));
+  });
+
+  it('recursive split after merge keeps line mapping', async () => {
+    let call = 0;
+    const responses = [
+      JSON.stringify({
+        anchors: [{ anchor: '## 7.7 B', description: '', suggested_title: 'B' }],
+        is_atomic: false,
+      }),
+      JSON.stringify({
+        anchors: [{ anchor: '## 7.8 C', description: '', suggested_title: 'C' }],
+        is_atomic: false,
+      }),
+      JSON.stringify({ anchors: [], is_atomic: false }),
+    ];
+    const llm = mockLlm(() => responses[Math.min(call++, responses.length - 1)]);
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1000 });
+    const content =
+      '## 7.6 A\n短\n' +
+      '## 7.7 B\n' + 'b'.repeat(2200) + '\n' +
+      '## 7.8 C\n' + 'c'.repeat(1500);
+    const node = new ChunkNode('chunk_0001', 'Big Chapter', [], content, 100, 105, 1);
+    await merger.recursivePeel(node);
+    expect(node.children.length).toBe(1);
+    const merged = node.children[0];
+    expect(merged.children.length).toBe(2);
+    expect([merged.children[0].startLine, merged.children[0].endLine]).toEqual([100, 103]);
+    expect([merged.children[1].startLine, merged.children[1].endLine]).toEqual([104, 105]);
+  });
+
+  it('never emits an inverted range for an empty parent range', async () => {
+    const llm = mockLlm(() =>
+      JSON.stringify({
+        anchors: [{ anchor: '## 7.7 B', description: '', suggested_title: 'B' }],
+        is_atomic: false,
+      }),
+    );
+    const merger = new TreeMerger(llm, { chunkMaxTokens: 500, chunkMinThreshold: 1 });
+    const content = '## 7.6 A\n' + 'a'.repeat(1500) + '\n## 7.7 B\n' + 'b'.repeat(1500);
+    const node = new ChunkNode('chunk_0001', 'Chapter', [], content, 0, 0, 1);
+    await merger.recursivePeel(node);
+    expect([node.children[1].startLine, node.children[1].endLine]).toEqual([2, 2]);
+  });
+});
+
+describe('deriveTitle parity fixture', () => {
+  interface TitleCase {
+    name: string;
+    content: string;
+    parent: string;
+    expected: string | null;
+  }
+  const cases = (
+    JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL('./fixtures/tree_title_parity.json', import.meta.url)),
+        'utf-8',
+      ),
+    ) as { cases: TitleCase[] }
+  ).cases;
+  const merger = new TreeMerger(mockLlm(() => ''));
+
+  it('fixture is populated', () => {
+    expect(cases.length).toBeGreaterThanOrEqual(15);
+    expect(cases.some((c) => c.expected === null)).toBe(true);
+  });
+
+  for (const c of cases) {
+    it(c.name, () => {
+      expect(merger.deriveTitle(c.content, c.parent)).toBe(c.expected);
+    });
+  }
 });

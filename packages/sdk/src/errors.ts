@@ -19,3 +19,12 @@ export type StageKey = 'mineru' | 'chunking' | 'peeling' | 'skill';
 export function isPdf2SkillError(e: unknown): e is Pdf2SkillError {
   return e instanceof Pdf2SkillError;
 }
+
+/** True when an error came from an upstream content-safety refusal. */
+export function isContentFilterError(e: unknown): boolean {
+  return (
+    typeof e === 'object' &&
+    e !== null &&
+    (e as { code?: string }).code === 'LLM_CONTENT_FILTER'
+  );
+}

@@ -22,6 +22,8 @@ BASE_SETTINGS = {
                 "base_url": "https://api.example.com/v1",
                 "api_key_env": "SILICONFLOW_API_KEY",
                 "chunking_model": "old-model",
+                "peeling_model": "old-peel-model",
+                "skill_engine_model": "old-skill-model",
                 "chunking_reasoning_effort": "",
             },
         },
@@ -230,6 +232,7 @@ def test_config_persists_all_sections(client, files):
             "local": {
                 "base_url": "https://local.example.com/v1",
                 "api_key_env": "LOCAL_API_KEY",
+                "chunking_model": "local-chunk-model",
                 "peeling_model": "peel",
             },
         },
@@ -351,6 +354,9 @@ def test_config_deletes_providers(client, files):
             "local": {
                 "base_url": "https://local.example.com/v1",
                 "api_key_env": "LOCAL_API_KEY",
+                "chunking_model": "local-chunk",
+                "peeling_model": "local-peel",
+                "skill_engine_model": "local-skill",
             }
         },
         "delete_providers": ["siliconflow"],
@@ -395,3 +401,48 @@ def test_legacy_providers_endpoint_still_writes(client, files):
     assert resp.status_code == 200
     data = yaml.safe_load(settings.read_text(encoding="utf-8"))
     assert data["llm"]["providers"]["siliconflow"]["base_url"] == "https://api.example.com/v3"
+
+
+def test_config_rejects_routed_stage_with_empty_model(client, files):
+    settings, _ = files
+    before = settings.read_text(encoding="utf-8")
+
+    resp = client.post(
+        "/api/config",
+        json={
+            "providers": {
+                "muglike": {
+                    "base_url": "https://api.example.com/v1",
+                    "api_key_env": "MUGLIKE_API_KEY",
+                    "chunking_model": "",
+                    "peeling_model": "peel-model",
+                    "skill_engine_model": "skill-model",
+                }
+            },
+            "routers": {"chunking": "muglike", "peeling": "muglike", "skillEngine": "muglike"},
+        },
+    )
+
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["error"]["code"] == "MISSING_STAGE_MODEL"
+    assert settings.read_text(encoding="utf-8") == before
+
+
+def test_config_allows_unrouted_provider_with_empty_model(client, files):
+    resp = client.post(
+        "/api/config",
+        json={
+            "providers": {
+                "muglike": {
+                    "base_url": "https://api.example.com/v1",
+                    "api_key_env": "MUGLIKE_API_KEY",
+                    "chunking_model": "",
+                    "peeling_model": "peel-model",
+                    "skill_engine_model": "skill-model",
+                }
+            },
+            "routers": {"chunking": "siliconflow", "peeling": "siliconflow", "skillEngine": "siliconflow"},
+        },
+    )
+
+    assert resp.status_code == 200, resp.text

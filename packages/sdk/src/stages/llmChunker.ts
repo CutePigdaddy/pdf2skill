@@ -1,4 +1,5 @@
 import chunkStrategyPrompt from '../prompts/chunk_strategy.txt?raw';
+import { isContentFilterError } from '../errors';
 import { charCount } from './levenshtein';
 import type { LlmTransport } from './llmTransport';
 
@@ -75,7 +76,7 @@ export class LlmChunker {
         splitPlan = this.llm.parseJson(response);
         break;
       } catch (e) {
-        if ((e as Error).name === 'AbortError') throw e;
+        if ((e as Error).name === 'AbortError' || isContentFilterError(e)) throw e;
         console.warn(`LLM chunk strategy attempt ${attempt + 1} failed: ${e}`);
       }
     }

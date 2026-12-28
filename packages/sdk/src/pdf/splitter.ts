@@ -4,6 +4,7 @@ import { Pdf2SkillError } from '../errors';
 export interface SplitPart {
   name: string;
   bytes: Uint8Array;
+  pageCount: number;
 }
 
 /**
@@ -32,7 +33,7 @@ export async function splitPdfIfNeeded(
   const totalPages = doc.getPageCount();
   const stem = filename.replace(/\.pdf$/i, '');
   if (totalPages <= pageLimit) {
-    return [{ name: filename, bytes: pdfBytes }];
+    return [{ name: filename, bytes: pdfBytes, pageCount: totalPages }];
   }
 
   const pagesPerSplit = Math.min(pageLimit, 200);
@@ -57,7 +58,11 @@ export async function splitPdfIfNeeded(
       );
     }
     const bytes = new Uint8Array(await out.save());
-    parts.push({ name: `${stem}_part${String(i + 1).padStart(2, '0')}.pdf`, bytes });
+    parts.push({
+      name: `${stem}_part${String(i + 1).padStart(2, '0')}.pdf`,
+      bytes,
+      pageCount: end - start,
+    });
   }
   return parts;
 }

@@ -190,3 +190,21 @@ describe('LlmChunker.extractChunks', () => {
     expect(chunks.every((c) => !c.is_atomic)).toBe(true);
   });
 });
+
+describe('LlmChunker content filter', () => {
+  it('propagates content-filter errors without retrying', async () => {
+    let calls = 0;
+    const llm: LlmTransport = {
+      async chat() {
+        calls += 1;
+        throw Object.assign(new Error('blocked'), { code: 'LLM_CONTENT_FILTER' });
+      },
+      parseJson(text: string) {
+        return JSON.parse(text);
+      },
+    };
+    const chunker = new LlmChunker(llm);
+    await expect(chunker.split(DOC)).rejects.toMatchObject({ code: 'LLM_CONTENT_FILTER' });
+    expect(calls).toBe(1);
+  });
+});

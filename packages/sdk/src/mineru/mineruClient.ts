@@ -53,6 +53,7 @@ interface BatchPartItem {
   targetDir: FileSystemDirectoryHandle;
   sourceIndex: number;
   partIndex: number;
+  pageCount: number;
 }
 
 interface FileResult {
@@ -64,6 +65,20 @@ interface FileResult {
   err_msg?: string;
   extract_progress?: { extracted_pages?: number; total_pages?: number; start_time?: string };
 }
+
+/** Sticky per-part page counters: MinerU drops `extract_progress` once a part is done. */
+interface BatchProgressState {
+  totals: Map<string, number>;
+  extracted: Map<string, number>;
+  /** Highest pct emitted so far; keeps progress monotonic across polls and batches. */
+  lastPct: number;
+}
+
+const sumMap = (m: Map<string, number>): number => {
+  let total = 0;
+  for (const v of m.values()) total += v;
+  return total;
+};
 
 /**
  * Port of core/pdf_processor.py::RemoteMinerUProcessor. All MinerU traffic is
@@ -83,9 +98,18 @@ export class RemoteMinerUClient {
     return `${this.config.backendBaseUrl}${path}`;
   }
 
-  private emitProgress(state: string, extracted = 0, total = 0): void {
+  private emitProgress(
+    state: string,
+    extracted: number,
+    total: number,
+    progress: BatchProgressState,
+    pctOverride?: number,
+  ): void {
     const phase = PHASE_MAP[state] ?? state;
-    const pct = total > 0 ? Math.trunc((extracted / total) * 100) : 0;
+    const rawPct = pctOverride ?? (total > 0 ? Math.trunc((extracted / total) * 100) : 0);
+    const clamped = Math.min(100, Math.max(0, rawPct));
+    const pct = Math.max(progress.lastPct, clamped);
+    progress.lastPct = pct;
     this.opts.onProgress?.({ phase, pct, extracted, total });
   }
 
@@ -233,6 +257,7 @@ export class RemoteMinerUClient {
   private async waitForBatchCompletion(
     batchId: string,
     batchItems: BatchPartItem[],
+    progress: BatchProgressState,
     timeoutMs = 1800_000,
     globalOffset = 0,
     globalTotal = batchItems.length,
@@ -250,12 +275,13 @@ export class RemoteMinerUClient {
       }
       const results = (data.data as { extract_result?: FileResult[] } | null | undefined)?.extract_result ?? [];
       if (results.length === 0) {
-        this.opts.onProgress?.({
-          phase: globalTotal > 1 ? `排队中 ${globalOffset}/${globalTotal} 完成` : PHASE_MAP.pending,
-          pct: globalTotal > 0 ? Math.trunc((globalOffset / globalTotal) * 100) : 0,
-          extracted: 0,
-          total: 0,
-        });
+        this.emitProgress(
+          globalTotal > 1 ? `排队中（${globalOffset}/${globalTotal} 已完成）` : 'pending',
+          sumMap(progress.extracted),
+          sumMap(progress.totals),
+          progress,
+          globalTotal > 0 ? Math.trunc((globalOffset / globalTotal) * 100) : 0,
+        );
         await this.sleep(10_000);
         continue;
       }
@@ -273,9 +299,6 @@ export class RemoteMinerUClient {
       }
 
       let doneCount = 0;
-      let extractedPages = 0;
-      let totalPages = 0;
-      let partProgressSum = 0;
       let activeState = 'pending';
       let activePriority = 0;
 
@@ -288,17 +311,19 @@ export class RemoteMinerUClient {
           throw new Pdf2SkillError(err.code, `${item.name}: ${err.message}`, err.advice, 'mineru');
         }
 
-        const progress = fileResult.extract_progress ?? {};
-        const ext = progress.extracted_pages ?? 0;
-        const tot = progress.total_pages ?? 0;
-        extractedPages += ext;
-        totalPages += tot;
+        const fileProgress = fileResult.extract_progress ?? {};
+        const tot = Math.max(progress.totals.get(item.dataId) ?? 0, fileProgress.total_pages ?? 0);
+        if (tot > 0) progress.totals.set(item.dataId, tot);
 
         if (fileResult.state === 'done') {
           doneCount++;
-          partProgressSum += 1;
+          // Done responses usually omit extract_progress; pin this part to its known total.
+          const known = progress.extracted.get(item.dataId) ?? 0;
+          progress.extracted.set(item.dataId, tot > 0 ? tot : known);
         } else {
-          partProgressSum += tot > 0 ? Math.min(1, ext / tot) : 0;
+          const extRaw = fileProgress.extracted_pages ?? 0;
+          const ext = tot > 0 ? Math.min(extRaw, tot) : extRaw;
+          progress.extracted.set(item.dataId, Math.max(progress.extracted.get(item.dataId) ?? 0, ext));
           const prio = STATE_PRIORITY[fileResult.state] ?? 1;
           if (prio > activePriority) {
             activePriority = prio;
@@ -307,31 +332,54 @@ export class RemoteMinerUClient {
         }
       }
 
+      // Derive per-part batch fractions from the sticky maps so a part that
+      // disappears from a poll or reports fewer pages cannot regress progress.
+      let partProgressSum = 0;
+      for (const item of batchItems) {
+        const tot = progress.totals.get(item.dataId) ?? 0;
+        const ext = progress.extracted.get(item.dataId) ?? 0;
+        if (tot > 0) {
+          partProgressSum += Math.min(1, ext / tot);
+        } else if (matched.get(item.dataId)?.state === 'done') {
+          partProgressSum += 1;
+        }
+      }
+
+      const extractedPages = sumMap(progress.extracted);
+      const totalPages = sumMap(progress.totals);
+
       if (doneCount === batchItems.length) {
-        if (globalTotal === 1) {
-          this.emitProgress('done', Math.max(extractedPages, 1), Math.max(totalPages, 1));
+        const completedGlobal = globalOffset + doneCount;
+        if (completedGlobal >= globalTotal) {
+          this.emitProgress(
+            `解析完成（${completedGlobal}/${globalTotal}）`,
+            extractedPages,
+            totalPages,
+            progress,
+            100,
+          );
         } else {
-          const completedGlobal = globalOffset + doneCount;
-          this.opts.onProgress?.({
-            phase: `解析中 ${completedGlobal}/${globalTotal} 完成`,
-            pct: Math.trunc((completedGlobal / globalTotal) * 100),
-            extracted: extractedPages,
-            total: totalPages,
-          });
+          this.emitProgress(
+            `本批完成（${completedGlobal}/${globalTotal}），继续提交下一批`,
+            extractedPages,
+            totalPages,
+            progress,
+            Math.trunc((completedGlobal / globalTotal) * 100),
+          );
         }
         return matched;
       }
 
-      const pct = Math.min(
-        100,
+      const pct =
         globalTotal === 1 && totalPages > 0
           ? Math.trunc((extractedPages / totalPages) * 100)
-          : Math.trunc(((globalOffset + partProgressSum) / globalTotal) * 100),
-      );
+          : globalTotal > 0
+            ? Math.trunc(((globalOffset + partProgressSum) / globalTotal) * 100)
+            : 0;
       const basePhase = PHASE_MAP[activeState] ?? activeState;
       const phase =
-        globalTotal > 1 ? `${basePhase} ${globalOffset + doneCount}/${globalTotal} 完成` : basePhase;
-      this.opts.onProgress?.({ phase, pct, extracted: extractedPages, total: totalPages });
+        globalTotal > 1 ? `${basePhase}（${globalOffset + doneCount}/${globalTotal} 已完成）` : basePhase;
+      this.emitProgress(phase, extractedPages, totalPages, progress, pct);
       await this.sleep(10_000);
     }
   }
@@ -340,15 +388,22 @@ export class RemoteMinerUClient {
   private async submitAndPollParts(parts: BatchPartItem[]): Promise<Map<string, FileResult>> {
     const allResults = new Map<string, FileResult>();
     if (parts.length === 0) return allResults;
+    const progress: BatchProgressState = { totals: new Map(), extracted: new Map(), lastPct: 0 };
+    // Seed totals from client-side page counts so MinerU never needs to report
+    // extract_progress (fast/cached/single-part jobs finish on the first poll).
+    for (const part of parts) {
+      if (part.pageCount > 0) progress.totals.set(part.dataId, part.pageCount);
+    }
 
     for (let offset = 0; offset < parts.length; offset += BATCH_UPLOAD_LIMIT) {
       const chunk = parts.slice(offset, offset + BATCH_UPLOAD_LIMIT);
-      this.opts.onProgress?.({
-        phase: parts.length > 1 ? `上传中 ${offset}/${parts.length} 完成` : PHASE_MAP.uploading,
-        pct: Math.trunc((offset / parts.length) * 100),
-        extracted: 0,
-        total: 0,
-      });
+      this.emitProgress(
+        parts.length > 1 ? `上传中（${offset}/${parts.length} 已完成）` : 'uploading',
+        sumMap(progress.extracted),
+        sumMap(progress.totals),
+        progress,
+        Math.trunc((offset / parts.length) * 100),
+      );
       const { batchId, uploadUrls } = await this.requestUploadUrls(
         chunk.map((item) => ({ name: item.name, dataId: item.dataId })),
       );
@@ -356,6 +411,7 @@ export class RemoteMinerUClient {
       const batchResults = await this.waitForBatchCompletion(
         batchId,
         chunk,
+        progress,
         1800_000,
         offset,
         parts.length,
@@ -482,6 +538,7 @@ export class RemoteMinerUClient {
       targetDir: jobRoot,
       sourceIndex: 0,
       partIndex: idx,
+      pageCount: part.pageCount,
     }));
     const results = await this.submitAndPollParts(batchItems);
     const mdContents: string[] = [];
@@ -526,6 +583,7 @@ export class RemoteMinerUClient {
         targetDir: source.sourceDir,
         sourceIndex: source.index,
         partIndex: partIdx,
+        pageCount: part.pageCount,
       }));
       sourcePlans.push({ source, items });
       allParts.push(...items);

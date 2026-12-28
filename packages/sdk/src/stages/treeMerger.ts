@@ -2,6 +2,7 @@ import type { LlmTransport } from './llmTransport';
 import { charCount, codePoints, levenshteinCp } from './levenshtein';
 import { ensureDir, writeText } from '../storage/opfs';
 import { loadPeelCache, peelCacheKey, savePeelCache } from './peelCache';
+import { formatYamlScalar } from './yamlScalar';
 
 export class ChunkNode {
   children: ChunkNode[] = [];
@@ -81,6 +82,36 @@ export interface BaseChunkInput {
 }
 
 const fmt = (n: number): string => n.toLocaleString('en-US');
+
+// Numbered list items / exercise prompts MinerU renders as headers but which
+// are sub-items, not sections ("1. 间接引用坏指针", "1.原码表示法", "(1) …",
+// "2）…", "①…"). Parity: core/tree_merger.py.
+const SUBITEM_HEADER_RE = /^(?:\p{Nd}+[\.、．](?!\p{Nd})|[\(（]\p{Nd}+[\)）]|\p{Nd}+[）)]|[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮])/u;
+const SECTION_NUM_RE = /^\*?(\p{Nd}+(?:\.\p{Nd}+)+)/u;
+const CHAPTER_RE = /^(?:第\s*[\p{Nd}一二三四五六七八九十百零〇两]+\s*章|chapter\s+\p{Nd}+)/iu;
+const BARE_CHAPTER_RE = /^(?:第\s*[\p{Nd}一二三四五六七八九十百零〇两]+\s*章|chapter\s+\p{Nd}+)\s*$/iu;
+const NOISE_HEADER_RE = /^(?:(?:exercise|theorem|principle|lemma|corollary|definition|example|problem|proposition|figure|fig\.?|table|algorithm|listing)\s+(?:[a-z]\.?)?\p{Nd}|例(?:题)?\s*\p{Nd}|习题\s*\p{Nd}|(?:证明|解答|答案)\s*[:：.．]?$|[-–—•·●▪]\s|[0-9a-f]{6,}:\s|\p{Nd}+\s*$)/iu;
+// Sidebar callouts rendered as headers; matched exactly or with a trailing colon
+// so real named sections (习题 / 本章小结 / 参考文献) are never dropped.
+const CALLOUT_LABELS = ['小贴士', '注意', '提示'];
+const TITLE_MAX_SECTIONS = 4;
+const TITLE_MAX_CHARS = 120;
+
+function isNoiseHeader(text: string): boolean {
+  return NOISE_HEADER_RE.test(text) || text.includes(' = ') || text.includes('＝');
+}
+
+function capTitle(sections: string[]): string {
+  const kept: string[] = [];
+  for (const section of sections) {
+    const candidate = [...kept, section].join(' & ');
+    if (kept.length && (kept.length >= TITLE_MAX_SECTIONS || charCount(candidate) > TITLE_MAX_CHARS)) {
+      return `${kept.join(' & ')} …`;
+    }
+    kept.push(section);
+  }
+  return kept.join(' & ');
+}
 
 /**
  * Stage 3: TOC drilling & merging. Port of core/tree_merger.py::TreeMerger.
@@ -291,6 +322,146 @@ export class TreeMerger {
     return this.findAnchorMatch(content, anchor).pos;
   }
 
+  private normalizeHeader(text: string): string {
+    return text.replace(/\\\*/g, '*').trim();
+  }
+
+  /**
+   * ATX headers outside fenced code blocks. Hash-prefixed lines inside
+   * ``` / ~~~ fences are code comments, not section headings.
+   * Parity: core/tree_merger.py::_extract_headers.
+   */
+  private extractHeaders(subContent: string): string[] {
+    const headers: string[] = [];
+    let fenceChar = '';
+    let fenceLen = 0;
+    for (const rawLine of subContent.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (fenceChar) {
+        const stripped = line.replace(/^ +/, '');
+        if (line.length - stripped.length <= 3) {
+          let n = 0;
+          while (n < stripped.length && stripped[n] === fenceChar) n++;
+          if (n >= fenceLen && /^[ \t]*$/.test(stripped.slice(n))) {
+            fenceChar = '';
+            fenceLen = 0;
+          }
+        }
+        continue;
+      }
+      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+      if (fence) {
+        fenceChar = fence[1][0];
+        fenceLen = fence[1].length;
+        continue;
+      }
+      const match = /^#+[ \t]+(.+)$/.exec(line);
+      if (match) headers.push(match[1]);
+    }
+    return headers;
+  }
+
+  /** Append incoming title sections not already named in existing. */
+  private mergeTitles(existing: string, incoming: string): string {
+    const parts = existing.split(' & ');
+    for (const part of incoming.split(' & ')) {
+      if (part && !parts.includes(part)) parts.push(part);
+    }
+    return parts.join(' & ');
+  }
+
+  private sectionDepth(text: string): number {
+    if (CHAPTER_RE.test(text)) return 1;
+    const m = SECTION_NUM_RE.exec(text);
+    if (m) return (m[1].match(/\./g) ?? []).length + 1;
+    return 2;
+  }
+
+  private isCalloutHeader(text: string): boolean {
+    return CALLOUT_LABELS.some(
+      (label) => text === label || text.startsWith(label + '：') || text.startsWith(label + ':'),
+    );
+  }
+
+  /**
+   * Title naming the top-level sections this segment actually covers; null
+   * when it has no section headers (caller falls back to LLM / "(Part N)").
+   * Numbered sub-items are filtered out and a leading header duplicating the
+   * parent title is skipped. Parity: core/tree_merger.py::_derive_title.
+   */
+  deriveTitle(subContent: string, parentTitle: string): string | null {
+    const headers = this.extractHeaders(subContent);
+    const sections = [
+      ...new Set(
+        headers
+          .map((h) => this.normalizeHeader(h))
+          .filter(
+            (h) =>
+              h &&
+              !SUBITEM_HEADER_RE.test(h) &&
+              !this.isCalloutHeader(h) &&
+              !isNoiseHeader(h),
+          ),
+      ),
+    ];
+
+    // Promote a bare chapter marker + following unnumbered header
+    // ("# 第1章" / "# 二进制编码") into one chapter label.
+    const entries: Array<{ label: string; src: string }> = [];
+    let idx = 0;
+    while (idx < sections.length) {
+      const header = sections[idx];
+      const next = sections[idx + 1];
+      if (
+        BARE_CHAPTER_RE.test(header) &&
+        next !== undefined &&
+        this.sectionDepth(next) === 2 &&
+        !SECTION_NUM_RE.test(next)
+      ) {
+        entries.push({ label: `${header} ${next}`, src: header });
+        idx += 2;
+        continue;
+      }
+      entries.push({ label: header, src: header });
+      idx += 1;
+    }
+
+    const seen = new Set<string>();
+    const unique = entries.filter((e) => {
+      if (seen.has(e.label)) return false;
+      seen.add(e.label);
+      return true;
+    });
+    const parent = this.normalizeHeader(parentTitle);
+    while (unique.length && unique[0].label === parent) unique.shift();
+    if (!unique.length) return null;
+    const depths = unique.map((e) => this.sectionDepth(e.src));
+    const shallowest = Math.min(...depths);
+    const keep = new Set<number>([0]);
+    depths.forEach((depth, i) => {
+      if (depth === shallowest || (shallowest === 1 && depth === 2)) keep.add(i);
+    });
+    return capTitle(
+      [...keep].sort((a, b) => a - b).map((i) => unique[i].label),
+    );
+  }
+
+  /** Map a [startPos, endPos) code-point span back to source line numbers. */
+  private childLineRange(
+    parent: ChunkNode,
+    cps: string[],
+    startPos: number,
+    endPos: number,
+  ): [number, number] {
+    const prefixNl = (k: number) => cps.slice(0, k).filter((c) => c === '\n').length;
+    const startLine = parent.startLine + prefixNl(startPos);
+    const rawEndLine =
+      endPos >= cps.length
+        ? parent.endLine
+        : parent.startLine + prefixNl(Math.max(endPos - 1, startPos));
+    return [startLine, Math.max(rawEndLine, startLine)];
+  }
+
   /** Recursively split a ChunkNode if it exceeds token limits. */
   async recursivePeel(chunk: ChunkNode, currentIteration = 2): Promise<ChunkNode[]> {
     this.ensureCounterAbove(chunk.id);
@@ -438,34 +609,35 @@ export class TreeMerger {
     }
     this.logFn(`  [Split] ${chunk.id} → ${sortedPositions.length - 1} parts`);
 
-    const rawChildChunks: Array<{ content: string; title: string }> = [];
+    const rawChildChunks: Array<{ content: string; title: string; startPos: number; endPos: number }> = [];
     for (let i = 0; i < sortedPositions.length - 1; i++) {
-      const startPos = sortedPositions[i];
-      const endPos = sortedPositions[i + 1];
-      const subContent = contentCps.slice(startPos, endPos).join('').trim();
+      const rawStart = sortedPositions[i];
+      const rawEnd = sortedPositions[i + 1];
+      const rawCps = contentCps.slice(rawStart, rawEnd);
+      const rawText = rawCps.join('');
+      const subContent = rawText.trim();
       if (!subContent) continue;
+      // Map to the trimmed source span so child line ranges and merged
+      // content stay exact slices of the parent text.
+      const startPos = rawStart + (rawCps.length - codePoints(rawText.trimStart()).length);
+      const endPos = startPos + codePoints(subContent).length;
 
-      let title =
-        i < sortedTitles.length && sortedTitles[i]
+      // Prefer the section headers actually present over a wrong-but-present
+      // LLM suggestion, which otherwise lands the title one section ahead.
+      const derived = this.deriveTitle(subContent, chunk.title);
+      const title =
+        derived ??
+        (i < sortedTitles.length && sortedTitles[i]
           ? (sortedTitles[i] as string)
-          : `${chunk.title} (Part ${i + 1})`;
+          : `${chunk.title} (Part ${i + 1})`);
 
-      const headers = [...subContent.matchAll(/^#+\s+([^\n]+)$/gm)].map((m) => m[1]);
-      if (headers.length === 1) {
-        title = headers[0];
-      } else if (
-        headers.length > 1 &&
-        (!sortedTitles[i] || title.includes('Part'))
-      ) {
-        title = `${headers[0]} & ${headers[headers.length - 1]}`;
-      }
-
-      rawChildChunks.push({ content: subContent, title });
+      rawChildChunks.push({ content: subContent, title, startPos, endPos });
     }
 
     // Tiny chunk auto-merging
     const minThreshold = this.config.chunkMinThreshold;
     const childChunks: ChunkNode[] = [];
+    const childSpans: Array<[number, number]> = [];
 
     let i = 0;
     while (i < rawChildChunks.length) {
@@ -474,35 +646,37 @@ export class TreeMerger {
       if (charCount(current.content) < minThreshold) {
         if (i + 1 < rawChildChunks.length) {
           const nextChunk = rawChildChunks[i + 1];
-          nextChunk.content = current.content + '\n\n' + nextChunk.content;
-          if (!nextChunk.title.includes(' & ')) {
-            nextChunk.title = `${current.title} & ${nextChunk.title}`;
-          }
+          nextChunk.startPos = current.startPos;
+          nextChunk.content = contentCps.slice(nextChunk.startPos, nextChunk.endPos).join('');
+          nextChunk.title = this.mergeTitles(current.title, nextChunk.title);
           i += 1;
           continue;
         } else if (childChunks.length > 0) {
           const prevChunk = childChunks[childChunks.length - 1];
-          prevChunk.content += '\n\n' + current.content;
-          if (!prevChunk.title.includes(' & ')) {
-            prevChunk.title = `${prevChunk.title} & ${current.title}`;
-          }
+          const prevStart = childSpans[childSpans.length - 1][0];
+          prevChunk.content = contentCps.slice(prevStart, current.endPos).join('');
+          childSpans[childSpans.length - 1] = [prevStart, current.endPos];
+          prevChunk.endLine = this.childLineRange(chunk, contentCps, prevStart, current.endPos)[1];
+          prevChunk.title = this.mergeTitles(prevChunk.title, current.title);
           i += 1;
           continue;
         }
       }
 
+      const [childStart, childEnd] = this.childLineRange(chunk, contentCps, current.startPos, current.endPos);
       childChunks.push(
         new ChunkNode(
           this.generateChunkId(),
           current.title,
           [...chunk.parentPath, chunk.title],
           current.content,
-          chunk.startLine,
-          chunk.endLine,
+          childStart,
+          childEnd,
           currentIteration,
           false,
         ),
       );
+      childSpans.push([current.startPos, current.endPos]);
       i += 1;
     }
 
@@ -700,8 +874,8 @@ Return ONLY the JSON object. No prose.`;
       const pathStr = chunk.parentPath.length ? chunk.parentPath.join(' > ') : 'Root';
       const metadata = `---
 id: ${chunk.id}
-title: ${chunk.title}
-parent_path: ${pathStr}
+title: ${formatYamlScalar(chunk.title)}
+parent_path: ${formatYamlScalar(pathStr)}
 start_line: ${chunk.startLine}
 end_line: ${chunk.endLine}
 iteration: ${chunk.iteration}

@@ -402,3 +402,77 @@ def test_from_stage_tree_merging_keeps_peeling_cache(monkeypatch, tmp_path):
     run_pipeline(str(tmp_path / "book.pdf"), str(out_dir), from_stage="tree_merging")
 
     assert (cache_dir / "entry.json").exists()
+
+
+def test_old_peel_version_tree_checkpoint_is_rebuilt(monkeypatch, tmp_path):
+    from core.tree_merger import PEEL_CACHE_VERSION
+
+    out_dir = prepare(monkeypatch, tmp_path)
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion", "llm_chunking", "tree_merging"],
+        {
+            "pdf_conversion": {"md_file": str(out_dir / "full.md")},
+            "llm_chunking": {"base_chunks": []},
+            "tree_merging": {
+                "master_root": {"id": "master", "title": "Stale Root", "parent_path": [], "children": []},
+                "peel_cache_version": PEEL_CACHE_VERSION - 1,
+            },
+        },
+    )
+    skill_dir = out_dir / "generated_skills"
+    skill_dir.mkdir()
+    stale = skill_dir / ".checkpoint.json"
+    stale.write_text("{}", encoding="utf-8")
+
+    run_pipeline(str(tmp_path / "book.pdf"), str(out_dir))
+
+    assert FakeMerger.instances[0].build_calls == 1
+    assert not stale.exists()
+    cp = CheckpointManager(out_dir)
+    assert cp.get_stage_data("tree_merging")["peel_cache_version"] == PEEL_CACHE_VERSION
+
+
+def test_legacy_tree_checkpoint_without_peel_version_is_rebuilt(monkeypatch, tmp_path):
+    from core.tree_merger import PEEL_CACHE_VERSION
+
+    out_dir = prepare(monkeypatch, tmp_path)
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion", "llm_chunking", "tree_merging"],
+        {
+            "pdf_conversion": {"md_file": str(out_dir / "full.md")},
+            "llm_chunking": {"base_chunks": []},
+            "tree_merging": {
+                "master_root": {"id": "master", "title": "Legacy Root", "parent_path": [], "children": []},
+            },
+        },
+    )
+
+    run_pipeline(str(tmp_path / "book.pdf"), str(out_dir))
+
+    assert FakeMerger.instances[0].build_calls == 1
+    cp = CheckpointManager(out_dir)
+    assert cp.get_stage_data("tree_merging")["peel_cache_version"] == PEEL_CACHE_VERSION
+
+
+def test_current_peel_version_tree_checkpoint_is_reused(monkeypatch, tmp_path):
+    from core.tree_merger import PEEL_CACHE_VERSION
+
+    out_dir = prepare(monkeypatch, tmp_path)
+    seed_checkpoint(
+        out_dir,
+        ["pdf_conversion", "llm_chunking", "tree_merging"],
+        {
+            "pdf_conversion": {"md_file": str(out_dir / "full.md")},
+            "llm_chunking": {"base_chunks": []},
+            "tree_merging": {
+                "master_root": {"id": "master", "title": "Document", "parent_path": [], "children": []},
+                "peel_cache_version": PEEL_CACHE_VERSION,
+            },
+        },
+    )
+
+    run_pipeline(str(tmp_path / "book.pdf"), str(out_dir))
+
+    assert FakeMerger.instances[0].build_calls == 0

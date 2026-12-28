@@ -1,0 +1,130 @@
+{
+  "cases": [
+    {
+      "name": "multi_section_names_top_level",
+      "content": "## 7.6 实例:Intel Core i7+Linux 存储系统\n正文\n## 7.6.1 层次化结构\n正文\n## 7.7 堆区动态分配\n正文\n## 7.7.3 隐式动态分配\n正文",
+      "parent": "第 7 章 虚拟存储器",
+      "expected": "7.6 实例:Intel Core i7+Linux 存储系统 & 7.7 堆区动态分配"
+    },
+    {
+      "name": "subitems_without_space_and_fullwidth_paren",
+      "content": "## 7.7.4 与存储访问相关的常见错误\n正文\n## 1.间接引用坏指针\n正文\n## 2）调用系统调用处理函数\n正文",
+      "parent": "7.7 堆区动态分配",
+      "expected": "7.7.4 与存储访问相关的常见错误"
+    },
+    {
+      "name": "fenced_code_hash_lines_ignored",
+      "content": "```awk\n# define N 1000\n```\n## 7.6.1 层次化结构\n正文",
+      "parent": "第 7 章 虚拟存储器",
+      "expected": "7.6.1 层次化结构"
+    },
+    {
+      "name": "tilde_fence_ignored",
+      "content": "~~~python\n## 7.9 fake heading\n~~~\n## 7.1 概述\n正文",
+      "parent": "X",
+      "expected": "7.1 概述"
+    },
+    {
+      "name": "duplicate_headers_deduped",
+      "content": "## 7.7 堆区动态分配\n正文\n## 7.7 堆区动态分配\n正文",
+      "parent": "X",
+      "expected": "7.7 堆区动态分配"
+    },
+    {
+      "name": "bare_hash_is_not_a_header",
+      "content": "#\n正文\n## 7.8 本章小结\n正文",
+      "parent": "X",
+      "expected": "7.8 本章小结"
+    },
+    {
+      "name": "crlf_headers",
+      "content": "## 7.6 A\r\n正文\r\n## 7.7 B\r\n正文",
+      "parent": "X",
+      "expected": "7.6 A & 7.7 B"
+    },
+    {
+      "name": "chinese_numeral_chapter",
+      "content": "## 第七章 图论\n正文\n## 7.1 基本概念\n正文",
+      "parent": "X",
+      "expected": "第七章 图论 & 7.1 基本概念"
+    },
+    {
+      "name": "english_chapter_heading",
+      "content": "## CHAPTER 2 Cryptography\n正文\n## 2.1 数论\n正文",
+      "parent": "X",
+      "expected": "CHAPTER 2 Cryptography & 2.1 数论"
+    },
+    {
+      "name": "bare_chapter_combines_with_name",
+      "content": "## 第1章\n正文\n## 二进制编码\n正文\n## 1.1 计算机系统概述\n正文",
+      "parent": "X",
+      "expected": "第1章 二进制编码 & 1.1 计算机系统概述"
+    },
+    {
+      "name": "leading_deeper_section_kept",
+      "content": "## 7.5.2 线性地址到物理地址的转换\n正文\n## \\*7.6 实例\n正文\n## 7.6.1 层次化结构\n正文\n## \\*7.7 堆区动态分配\n正文",
+      "parent": "第 7 章 虚拟存储器",
+      "expected": "7.5.2 线性地址到物理地址的转换 & *7.6 实例 & *7.7 堆区动态分配"
+    },
+    {
+      "name": "chapter_with_section_names",
+      "content": "## 第 2 章 连通和遍历\n正文\n## 2.1 连通和 DFS\n正文\n## 2.1.1 理论\n正文",
+      "parent": "X",
+      "expected": "第 2 章 连通和遍历 & 2.1 连通和 DFS"
+    },
+    {
+      "name": "noise_headers_filtered",
+      "content": "## 6.3 欧拉图\n正文\n## Exercise 6.3-1\n正文\n## Theorem 6.10\n正文\n## Principle 1.1 (Sum Principle)\n正文\n## 例 2.30 计算\n正文\n## 80483d2: 89 85 a0 fe ff ff mov\n正文\n## - 保留多少附加位才能保证运算的精度？\n正文\n## 执行时间的归一化值 = X / Y\n正文",
+      "parent": "X",
+      "expected": "6.3 欧拉图"
+    },
+    {
+      "name": "noise_only_returns_none",
+      "content": "## Exercise 1.1-1\n正文\n## 例 2.30 计算\n正文",
+      "parent": "X",
+      "expected": null
+    },
+    {
+      "name": "callouts_excluded",
+      "content": "## 7.1 虚拟存储器概述\n正文\n## 小贴士\n正文\n## 注意：边界情况\n正文",
+      "parent": "第 7 章 虚拟存储器",
+      "expected": "7.1 虚拟存储器概述"
+    },
+    {
+      "name": "named_sections_kept",
+      "content": "## 本章小结\n正文\n## 习题\n正文\n## 参考文献\n正文",
+      "parent": "X",
+      "expected": "本章小结 & 习题 & 参考文献"
+    },
+    {
+      "name": "parent_duplicate_skipped",
+      "content": "## 第 7 章 虚拟存储器\n正文\n## 7.1 虚拟存储器概述\n正文",
+      "parent": "第 7 章 虚拟存储器",
+      "expected": "7.1 虚拟存储器概述"
+    },
+    {
+      "name": "fullwidth_subitem_filtered",
+      "content": "## １. 题目\n正文",
+      "parent": "X",
+      "expected": null
+    },
+    {
+      "name": "fullwidth_section_depth",
+      "content": "## ７.８ 二级\n正文\n## ７.８.９ 三级\n正文",
+      "parent": "X",
+      "expected": "７.８ 二级"
+    },
+    {
+      "name": "cap_by_section_count",
+      "content": "## 1.1 甲\n## 1.2 乙\n## 1.3 丙\n## 1.4 丁\n## 1.5 戊\n正文",
+      "parent": "X",
+      "expected": "1.1 甲 & 1.2 乙 & 1.3 丙 & 1.4 丁 …"
+    },
+    {
+      "name": "cap_by_length",
+      "content": "## 1.1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n正文\n## 1.2 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n正文",
+      "parent": "X",
+      "expected": "1.1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa …"
+    }
+  ]
+}

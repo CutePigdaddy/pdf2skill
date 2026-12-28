@@ -215,6 +215,22 @@ Content of chapter one.`,
     const entries = await listDir(await ensureDir(refDir, 'images'));
     expect(entries.length).toBe(1);
   });
+
+  it('quotes unsafe YAML scalars in reference frontmatter', async () => {
+    const { jobRoot, skillDir } = await setup();
+    const tree = makeTree();
+    tree.children[0].title = '*7.6 注意: 边界';
+    tree.children[0].parentPath = ['Part: One'];
+    const engine = new SkillEngine(skillDir, makeLlm(), {
+      jobRoot: jobRoot as unknown as FileSystemDirectoryHandle,
+    });
+    await engine.generate(tree, 'Yaml Book');
+
+    const refDir = await ensureDir(skillDir, 'references');
+    const ref = await readText(refDir, 'chunk_0001.md');
+    expect(ref).toContain("title: '*7.6 注意: 边界'");
+    expect(ref).toContain("parent_path: 'Part: One'");
+  });
 });
 
 describe('SkillEngine.validateKebabName', () => {
@@ -231,5 +247,58 @@ describe('SkillEngine.validateKebabName', () => {
     expect(SkillEngine.validateKebabName('book--two')).toBe(false);
     expect(SkillEngine.validateKebabName('a'.repeat(65))).toBe(false);
     expect(SkillEngine.validateKebabName('book_name')).toBe(false);
+  });
+});
+
+describe('SkillEngine content filter', () => {
+  async function setupFilter() {
+    const jobRoot = mockOpfsRoot() as unknown as MockDirHandle;
+    const skillDir = await ensureDir(
+      jobRoot as unknown as FileSystemDirectoryHandle,
+      'generated_skills',
+    );
+    return { jobRoot, skillDir };
+  }
+
+  it('propagates content-filter during tagging', async () => {
+    const { jobRoot, skillDir } = await setupFilter();
+    const err = Object.assign(new Error('blocked'), { code: 'LLM_CONTENT_FILTER' });
+    const llm: LlmTransport = {
+      async chat(prompt: string) {
+        if (prompt.includes('curriculum designer')) return 'Overview\n[METADATA_DESC: d]';
+        if (prompt.includes('kebab-case')) return 'test-book';
+        throw err;
+      },
+      parseJson(text: string) {
+        return JSON.parse(text);
+      },
+    };
+    const engine = new SkillEngine(skillDir, llm, {
+      jobRoot: jobRoot as unknown as FileSystemDirectoryHandle,
+    });
+    await expect(engine.generate(makeTree(), 'Filter Book')).rejects.toMatchObject({
+      code: 'LLM_CONTENT_FILTER',
+    });
+  });
+
+  it('propagates content-filter during skill-name generation', async () => {
+    const { jobRoot, skillDir } = await setupFilter();
+    const err = Object.assign(new Error('blocked'), { code: 'LLM_CONTENT_FILTER' });
+    const llm: LlmTransport = {
+      async chat(prompt: string) {
+        if (prompt.includes('curriculum designer')) return 'Overview\n[METADATA_DESC: d]';
+        if (prompt.includes('kebab-case')) throw err;
+        return 'tags';
+      },
+      parseJson(text: string) {
+        return JSON.parse(text);
+      },
+    };
+    const engine = new SkillEngine(skillDir, llm, {
+      jobRoot: jobRoot as unknown as FileSystemDirectoryHandle,
+    });
+    await expect(engine.generate(makeTree(), 'Filter Book')).rejects.toMatchObject({
+      code: 'LLM_CONTENT_FILTER',
+    });
   });
 });

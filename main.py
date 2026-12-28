@@ -7,11 +7,12 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent))
 
 from utils.logger import logger
+from utils.llm_client import LLMContentFilterError
 from utils.checkpoint import CheckpointManager
 from utils.input_guard import InputMismatchError, InputValidationError, inspect_input
 from core.pdf_processor import PDFProcessor
 from core.llm_chunker import LLMChunker
-from core.tree_merger import TreeMerger, ChunkNode
+from core.tree_merger import TreeMerger, ChunkNode, PEEL_CACHE_VERSION
 from core.skill_engine import SkillEngine
 from core.onboarding import OnboardingWizard
 
@@ -145,6 +146,17 @@ def run_pipeline(pdf_path: str, output_dir: str, from_stage: str = None, restart
         )
         checkpoint.reset_from_stage("llm_chunking")
 
+    tree_stage_data = checkpoint.get_stage_data("tree_merging") or {}
+    if (
+        checkpoint.is_stage_completed("tree_merging")
+        and tree_stage_data.get("peel_cache_version") != PEEL_CACHE_VERSION
+    ):
+        logger.warning(
+            "Stage 3 checkpoint was built by an older peel algorithm "
+            f"(expected peel_cache_version={PEEL_CACHE_VERSION}); rebuilding tree."
+        )
+        checkpoint.reset_from_stage("tree_merging")
+
     # 1. PDF -> Markdown
     if input_identity.kind == "markdown":
         logger.info("--- Stage 1: Markdown input ---")
@@ -204,7 +216,13 @@ def run_pipeline(pdf_path: str, output_dir: str, from_stage: str = None, restart
                 "Checkpoint NOT saved — will retry on next run."
             )
         else:
-            checkpoint.mark_stage_completed("tree_merging", {"master_root": master_root.to_dict()})
+            checkpoint.mark_stage_completed(
+                "tree_merging",
+                {
+                    "master_root": master_root.to_dict(),
+                    "peel_cache_version": PEEL_CACHE_VERSION,
+                },
+            )
     else:
         logger.info("Loading merged tree from checkpoint...")
         tree_data = checkpoint.get_stage_data("tree_merging")["master_root"]
@@ -249,6 +267,9 @@ def main():
         sys.exit(130)
     except InputValidationError as e:
         logger.error(f"输入错误: {e}")
+        sys.exit(1)
+    except LLMContentFilterError as e:
+        logger.error(f"内容安全过滤: {e}")
         sys.exit(1)
     except ValueError as e:
         # Config/auth errors from LLMClient — already have friendly messages

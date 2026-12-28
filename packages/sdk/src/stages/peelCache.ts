@@ -1,7 +1,7 @@
 import { fileExists, readText, writeTextAtomic } from '../storage/opfs';
 
 /** Bump when the peel prompt or split algorithm changes. */
-export const PEEL_CACHE_VERSION = 1;
+export const PEEL_CACHE_VERSION = 2;
 
 export interface PeelCacheConfig {
   chunkMaxTokens: number;

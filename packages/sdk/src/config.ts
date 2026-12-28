@@ -136,6 +136,22 @@ export function validateConfig(config: Pdf2SkillConfig): ConfigIssue[] {
       });
     }
   }
+  const stageModels: Array<[string, string, keyof ProviderConfig]> = [
+    ['chunking', config.routers.chunking, 'chunking_model'],
+    ['peeling', config.routers.peeling, 'peeling_model'],
+    ['skillEngine', config.routers.skillEngine, 'skill_engine_model'],
+  ];
+  for (const [stage, name, modelKey] of stageModels) {
+    if (!name) continue;
+    const cfg = config.providers[name];
+    if (cfg && !String(cfg[modelKey] ?? '').trim()) {
+      issues.push({
+        code: 'MISSING_STAGE_MODEL',
+        message: `阶段 ${stage} 路由到的 Provider '${name}' 未配置 ${modelKey}`,
+        advice: `请在 Provider '${name}' 中填写 ${modelKey} 后再保存`,
+      });
+    }
+  }
   if (names.length === 0) {
     issues.push({
       code: 'NO_PROVIDER',

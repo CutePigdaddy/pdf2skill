@@ -5,6 +5,7 @@ import { defaultConfig, mergeConfig } from '../src/config';
 import type { LlmTransport } from '../src/stages/llmTransport';
 import { mockOpfsRoot } from './helpers/mockOpfs';
 import { CheckpointManager } from '../src/storage/checkpoint';
+import { PEEL_CACHE_VERSION } from '../src/stages/peelCache';
 import { dirExists, ensureDir, fileExists, readText, getDir, listDir, writeText } from '../src/storage/opfs';
 
 const DOC = `# Book Title
@@ -319,6 +320,41 @@ describe('runPipeline (markdown input)', () => {
         (c) => c.includes('technical indexer') || c.includes('curriculum designer'),
       ),
     ).toBe(true);
+  });
+
+  it('rebuilds a tree checkpoint built by an older peel algorithm', async () => {
+    const config = mergeConfig(defaultConfig(), {});
+    const { jobRoot, input } = mdInput();
+    await runPipeline({ jobRoot, config, input, createLlm: () => makeLlm() });
+
+    const stale = new CheckpointManager(jobRoot);
+    await stale.load();
+    const treeData = stale.getStageData<{
+      master_root: Record<string, unknown>;
+      peel_cache_version?: number;
+    }>('tree_merging')!;
+    treeData.master_root = { ...treeData.master_root, title: 'Stale Root', children: [] };
+    treeData.peel_cache_version = PEEL_CACHE_VERSION - 1;
+    await stale.save();
+
+    const llm2 = makeLlm();
+    await runPipeline({
+      jobRoot,
+      config,
+      input: { kind: 'markdown', filename: 'test book.md' },
+      createLlm: () => llm2,
+    });
+
+    const cp = new CheckpointManager(jobRoot);
+    await cp.load();
+    const rebuilt = cp.getStageData<{
+      master_root: Record<string, unknown>;
+      peel_cache_version?: number;
+    }>('tree_merging')!;
+    expect(rebuilt.peel_cache_version).toBe(PEEL_CACHE_VERSION);
+    expect(rebuilt.master_root.title).toBe('Document');
+    // Stale Stage 4 summaries had to be dropped too, so LLM calls re-ran.
+    expect(llm2.calls.length).toBeGreaterThan(0);
   });
 
   it('fromStage pdf_conversion clears cached Stage 1 artifacts', async () => {

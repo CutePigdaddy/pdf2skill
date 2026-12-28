@@ -130,6 +130,8 @@ python main.py "path/to/book.pdf" --restart                  # 清空断点与�
 | 打不开 `8501` 端口 | 确认 `python frontend/server.py` 仍在运行，且 `8501` 未被占用 |
 | 提示「代理后端未连接」 | 正式使用请运行 `python frontend/server.py`；仅开发热更新时才分开运行 `proxy_server.py` + `npm run dev:app` |
 | 报错 `NO_API_KEY` | 到「配置 → API Keys」设置对应 Provider Key；Remote MinerU 需额外设置 `MINERU_API_KEY` |
+| 报错 `LLM_CONTENT_FILTER` | 上游内容安全过滤拒绝该请求（重试无效）：切换该阶段的 Provider/模型，或检查当前文档/章节内容后重试 |
+| 保存配置报 `MISSING_STAGE_MODEL` | 被路由到的 Provider 缺少该阶段的模型（如 `chunking_model`）：在 Provider 配置中补齐模型后再保存 |
 | 反向代理或更换域名被拒绝 | 启动前通过环境变量 `PDF2SKILL_ALLOWED_HOSTS` 追加允许的 Host（防 DNS Rebinding） |
 
 ---

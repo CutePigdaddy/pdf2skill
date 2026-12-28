@@ -5,7 +5,8 @@ from pathlib import Path
 from tqdm import tqdm
 from core.tree_merger import ChunkNode
 from utils.logger import logger
-from utils.llm_client import LLMClient
+from utils.llm_client import LLMClient, LLMContentFilterError
+from utils.yaml_util import format_yaml_scalar
 from utils.naming import validate_skill_name
 from config.config import config
 from utils.checkpoint import CheckpointManager
@@ -87,6 +88,8 @@ class SkillEngine:
                 logger.info(f"LLM-generated skill name: {candidate}")
                 return candidate
             logger.warning(f"LLM name '{candidate}' failed validation, falling back to regex")
+        except LLMContentFilterError:
+            raise
         except Exception as e:
             logger.warning(f"LLM name generation failed: {e}, falling back to regex")
 
@@ -112,8 +115,8 @@ class SkillEngine:
         path_str = ' > '.join(node.parent_path) if node.parent_path else 'Root'
         metadata = f"""---
 id: {node.id}
-title: {node.title}
-parent_path: {path_str}
+title: {format_yaml_scalar(node.title)}
+parent_path: {format_yaml_scalar(path_str)}
 start_line: {node.start_line}
 end_line: {node.end_line}
 ---
@@ -213,6 +216,8 @@ end_line: {node.end_line}
                             # Persistent progress tracking
                             checkpoint.state["data"]["summaries"] = summaries
                             checkpoint.save()
+                        except LLMContentFilterError:
+                            raise
                         except Exception as e:
                             logger.error(f"Error tagging chunk {node.id}: {e}")
                             # Not written to summaries so chunk can be retried on re-run

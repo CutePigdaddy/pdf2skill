@@ -1,6 +1,8 @@
 import skillParadigmPrompt from '../prompts/skill_paradigm.txt?raw';
 import bookSummaryPrompt from '../prompts/book_summary.txt?raw';
 import skillNamePrompt from '../prompts/skill_name.txt?raw';
+import { isContentFilterError } from '../errors';
+import { formatYamlScalar } from './yamlScalar';
 import type { LlmTransport } from './llmTransport';
 import { ChunkNode } from './treeMerger';
 import { charCount, codePoints } from './levenshtein';
@@ -99,7 +101,7 @@ export class SkillEngine {
       }
       this.log(`LLM name '${candidate}' failed validation, falling back to regex`);
     } catch (e) {
-      if ((e as Error).name === 'AbortError') throw e;
+      if ((e as Error).name === 'AbortError' || isContentFilterError(e)) throw e;
       this.log(`LLM name generation failed: ${e}, falling back to regex`);
     }
 
@@ -200,7 +202,7 @@ export class SkillEngine {
             this.checkpoint.state.data.summaries = summaries;
             await this.checkpoint.save();
           } catch (e) {
-            if ((e as Error).name === 'AbortError') throw e;
+            if ((e as Error).name === 'AbortError' || isContentFilterError(e)) throw e;
             // Not written to summaries so the chunk is retried on re-run
             this.log(`Error tagging chunk ${node.id}: ${e}`, 'warn');
           }
@@ -212,8 +214,8 @@ export class SkillEngine {
       const pathStr = node.parentPath.length ? node.parentPath.join(' > ') : 'Root';
       const metadata = `---
 id: ${node.id}
-title: ${node.title}
-parent_path: ${pathStr}
+title: ${formatYamlScalar(node.title)}
+parent_path: ${formatYamlScalar(pathStr)}
 start_line: ${node.startLine}
 end_line: ${node.endLine}
 ---

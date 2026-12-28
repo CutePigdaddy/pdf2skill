@@ -127,6 +127,50 @@ function stubFetch(
   return { batches, uploadedNames, polledBatchIds };
 }
 
+interface ProgressEvent {
+  phase: string;
+  pct: number;
+  extracted: number;
+  total: number;
+}
+
+function makeProgressClient(config: ReturnType<typeof defaultConfig>): {
+  client: RemoteMinerUClient;
+  events: ProgressEvent[];
+} {
+  const events: ProgressEvent[] = [];
+  const client = new RemoteMinerUClient(config, { onProgress: (p) => events.push({ ...p }) });
+  (client as unknown as { sleep(ms: number): Promise<void> }).sleep = async () => {};
+  return { client, events };
+}
+
+/** Stub one MinerU batch whose extract-result polls follow a fixed sequence. */
+function stubPollSequence(polls: Array<(dataIds: string[]) => unknown[]>): void {
+  let dataIds: string[] = [];
+  let pollCount = 0;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    if (url.endsWith('/api/mineru/file-urls/batch')) {
+      const body = JSON.parse(String(init?.body)) as { files: Array<{ data_id: string }> };
+      dataIds = body.files.map((f) => f.data_id);
+      return jsonResponse({
+        code: 0,
+        data: { batch_id: 'batch-1', file_urls: dataIds.map(() => 'https://upload.example/x') },
+      });
+    }
+    if (url.includes('/api/mineru/upload')) return jsonResponse({ ok: true });
+    if (url.includes('/api/mineru/extract-results/batch/')) {
+      const poll = polls[Math.min(pollCount, polls.length - 1)];
+      pollCount += 1;
+      return jsonResponse({ code: 0, data: { extract_result: poll(dataIds) } });
+    }
+    if (url.includes('/api/mineru/download')) {
+      return new Response(await makeZip('part'), { status: 200 });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  });
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -208,6 +252,139 @@ describe('RemoteMinerUClient.process', () => {
     expect((err as Pdf2SkillError).message).toBe('下载 MinerU 结果失败: boom');
     expect((err as Pdf2SkillError).advice).toBe('请检查网络连接后重试');
   });
+
+  it('keeps page totals sticky and monotonic while split parts report and finish', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 2;
+    const { client, events } = makeProgressClient(config);
+    const root = mockOpfsRoot();
+
+    let dataIds: string[] = [];
+    let pollCount = 0;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/api/mineru/file-urls/batch')) {
+        const body = JSON.parse(String(init?.body)) as { files: Array<{ data_id: string }> };
+        dataIds = body.files.map((f) => f.data_id);
+        return jsonResponse({
+          code: 0,
+          data: { batch_id: 'batch-1', file_urls: dataIds.map(() => 'https://upload.example/x') },
+        });
+      }
+      if (url.includes('/api/mineru/upload')) return jsonResponse({ ok: true });
+      if (url.includes('/api/mineru/extract-results/batch/')) {
+        pollCount += 1;
+        const [p1, p2] = dataIds;
+        const byPoll: Record<number, unknown[]> = {
+          1: [{ data_id: p1, state: 'running', extract_progress: { extracted_pages: 1, total_pages: 2 } }],
+          2: [
+            { data_id: p1, state: 'running', extract_progress: { extracted_pages: 2, total_pages: 2 } },
+            { data_id: p2, state: 'running', extract_progress: { extracted_pages: 0, total_pages: 1 } },
+          ],
+          3: [
+            { data_id: p1, state: 'done', full_zip_url: 'https://download.example/1.zip' },
+            { data_id: p2, state: 'running', extract_progress: { extracted_pages: 1, total_pages: 1 } },
+          ],
+          4: [
+            { data_id: p1, state: 'done', full_zip_url: 'https://download.example/1.zip' },
+            { data_id: p2, state: 'done', full_zip_url: 'https://download.example/2.zip' },
+          ],
+        };
+        return jsonResponse({ code: 0, data: { extract_result: byPoll[pollCount] ?? byPoll[4] } });
+      }
+      if (url.includes('/api/mineru/download')) {
+        return new Response(await makeZip('part'), { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    await client.process(await makePdf(3), 'book.pdf', root);
+
+    const reports = events.filter((e) => e.total > 0);
+    expect(reports.length).toBeGreaterThanOrEqual(5);
+    // Totals are seeded from the split parts' page counts before MinerU reports anything.
+    expect(reports.map((e) => e.total)).toEqual([3, 3, 3, 3, 3]);
+    expect(reports.map((e) => e.extracted)).toEqual([0, 1, 2, 3, 3]);
+    expect(reports[2].phase).toBe('解析中（0/2 已完成）');
+    expect(reports[3].phase).toBe('解析中（1/2 已完成）');
+    expect(reports[4]).toMatchObject({ phase: '解析完成（2/2）', pct: 100 });
+  });
+
+  it('keeps pct and page counters monotonic when a reporting part disappears or regresses', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 2;
+    const { client, events } = makeProgressClient(config);
+    const root = mockOpfsRoot();
+    const zip = 'https://download.example/part.zip';
+
+    stubPollSequence([
+      ([p1]) => [
+        { data_id: p1, state: 'running', extract_progress: { extracted_pages: 2, total_pages: 2 } },
+      ],
+      ([, p2]) => [
+        { data_id: p2, state: 'running', extract_progress: { extracted_pages: 0, total_pages: 1 } },
+      ],
+      ([p1, p2]) => [
+        { data_id: p1, state: 'running', extract_progress: { extracted_pages: 1, total_pages: 2 } },
+        { data_id: p2, state: 'running', extract_progress: { extracted_pages: 0, total_pages: 1 } },
+      ],
+      ([p1, p2]) => [
+        { data_id: p1, state: 'done', full_zip_url: zip },
+        { data_id: p2, state: 'running', extract_progress: { extracted_pages: 1, total_pages: 1 } },
+      ],
+      ([p1, p2]) => [
+        { data_id: p1, state: 'done', full_zip_url: zip },
+        { data_id: p2, state: 'done', full_zip_url: zip },
+      ],
+    ]);
+
+    await client.process(await makePdf(3), 'book.pdf', root);
+
+    const pcts = events.map((e) => e.pct);
+    expect(pcts).toEqual([...pcts].sort((a, b) => a - b));
+    for (let i = 1; i < events.length; i++) {
+      expect(events[i].extracted).toBeGreaterThanOrEqual(events[i - 1].extracted);
+      expect(events[i].total).toBeGreaterThanOrEqual(events[i - 1].total);
+    }
+    expect(events.at(-1)).toEqual({ phase: '解析完成（2/2）', pct: 100, extracted: 3, total: 3 });
+  });
+
+  it('counts a part already done on the first poll toward totals and extracted pages', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 2;
+    const { client, events } = makeProgressClient(config);
+    const root = mockOpfsRoot();
+    const zip = 'https://download.example/part.zip';
+
+    stubPollSequence([
+      ([p1, p2]) => [
+        { data_id: p1, state: 'done', full_zip_url: zip },
+        { data_id: p2, state: 'running', extract_progress: { extracted_pages: 0, total_pages: 1 } },
+      ],
+      ([p1, p2]) => [
+        { data_id: p1, state: 'done', full_zip_url: zip },
+        { data_id: p2, state: 'done', full_zip_url: zip },
+      ],
+    ]);
+
+    await client.process(await makePdf(3), 'book.pdf', root);
+
+    expect(events.every((e) => e.total === 3)).toBe(true);
+    expect(events.at(-1)).toEqual({ phase: '解析完成（2/2）', pct: 100, extracted: 3, total: 3 });
+  });
+
+  it('reports a single-part PDF done on the first poll as 解析完成（1/1） with real page counts', async () => {
+    const config = defaultConfig();
+    config.pdf.page_limit = 200;
+    const { client, events } = makeProgressClient(config);
+    const root = mockOpfsRoot();
+    stubFetch();
+
+    await client.process(await makePdf(4), 'book.pdf', root);
+
+    expect(events.at(-1)).toEqual({ phase: '解析完成（1/1）', pct: 100, extracted: 4, total: 4 });
+    expect(events.every((e) => e.pct >= 0 && e.pct <= 100 && e.phase !== 'done')).toBe(true);
+  });
 });
 
 describe('RemoteMinerUClient.processBatchSources', () => {
@@ -267,7 +444,7 @@ describe('RemoteMinerUClient.processBatchSources', () => {
   it('chunks submissions exceeding BATCH_UPLOAD_LIMIT (50) into sequential batches of 50 + 2', async () => {
     const config = defaultConfig();
     config.pdf.page_limit = 5;
-    const client = new RemoteMinerUClient(config);
+    const { client, events } = makeProgressClient(config);
     const root = mockOpfsRoot();
     const sourcesRoot = await ensureDir(root, 'sources');
     const sharedImagesDir = await ensureDir(root, 'images');
@@ -295,6 +472,21 @@ describe('RemoteMinerUClient.processBatchSources', () => {
     expect(outputs).toHaveLength(52);
     expect(outputs[0].markdown).toContain('Content of doc_01.pdf');
     expect(outputs[51].markdown).toContain('Content of doc_52.pdf');
+
+    const pcts = events.map((e) => e.pct);
+    expect(pcts).toEqual([...pcts].sort((a, b) => a - b));
+    expect(events).toContainEqual({
+      phase: '本批完成（50/52），继续提交下一批',
+      pct: 96,
+      extracted: 50,
+      total: 52,
+    });
+    expect(events.at(-1)).toEqual({
+      phase: '解析完成（52/52）',
+      pct: 100,
+      extracted: 52,
+      total: 52,
+    });
   });
 
   it('fails immediately with mineruError mentioning the failing filename when any batch item fails', async () => {

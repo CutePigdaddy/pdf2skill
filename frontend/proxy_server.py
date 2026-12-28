@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import socket
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -47,6 +48,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 load_dotenv(Path(__file__).parent.parent / ".env")
 
 PROJECT_ROOT = Path(__file__).parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+from utils.content_filter import is_content_filter_error  # noqa: E402
+
 SETTINGS_PATH = PROJECT_ROOT / "config" / "settings.yaml"
 ENV_PATH = PROJECT_ROOT / ".env"
 MINERU_BASE_URL = "https://mineru.net/api/v4"
@@ -372,6 +377,22 @@ def _resolve_provider(provider: str):
 def _map_llm_http_error(provider: str, model: str, status: int, body_text: str) -> dict:
     """Map an upstream HTTP status to the structured envelope (Chinese, aligned
     with utils/llm_client.py's messages)."""
+    if is_content_filter_error(body_text):
+        if status >= 500:
+            advice = (
+                "上游返回内容安全类 5xx（偶发可重试恢复）；若持续失败："
+                "请切换该阶段的 Provider/模型，或检查当前文档/章节内容后重试"
+            )
+        else:
+            advice = (
+                "该错误由上游内容审查触发，重试无效："
+                "请切换该阶段的 Provider/模型，或检查当前文档/章节内容后重试"
+            )
+        return _err_payload(
+            "LLM_CONTENT_FILTER",
+            f"上游安全过滤拒绝该请求 (HTTP {status}) — provider '{provider}' 的模型 '{model}' 判定请求内容敏感",
+            advice,
+        )
     if status == 401:
         return _err_payload("LLM_AUTH",
                             f"API 认证失败 (HTTP 401) — provider '{provider}' 的 API Key 无效或已过期",
@@ -465,7 +486,7 @@ def llm_chat(body: dict):
         else:
             if resp.status_code == 200:
                 try:
-                    return {"ok": True, "body": resp.json()}
+                    payload_json = resp.json()
                 except ValueError:
                     import json as _json
                     return Response(
@@ -473,8 +494,22 @@ def llm_chat(body: dict):
                             "LLM_PARSE", "LLM 返回了非 JSON 响应体，无法解析",
                             f"响应前 200 字符: {resp.text[:200]}"), ensure_ascii=False),
                         media_type="application/json")
+                if (
+                    isinstance(payload_json, dict)
+                    and payload_json.get("error")
+                    and is_content_filter_error(resp.text)
+                ):
+                    raise HTTPException(200, _err_payload(
+                        "LLM_CONTENT_FILTER",
+                        f"上游安全过滤拒绝该请求 (HTTP 200 包裹错误) — provider '{provider}' 的模型 '{model}' 判定请求内容敏感",
+                        "该错误由上游内容审查触发，重试无效：请切换该阶段的 Provider/模型，或检查当前文档/章节内容后重试",
+                    ))
+                return {"ok": True, "body": payload_json}
             err = _map_llm_http_error(provider, model, resp.status_code, resp.text)
-            # Only retry transient failures (429/5xx), never auth/config errors
+            # Only retry transient failures (429/5xx), never auth/config errors.
+            # A content-filter refusal wrapped in HTTP 5xx is retried because
+            # Qoder's 502 new_sensitive is empirically flaky (same prompt can
+            # succeed on the next attempt); HTTP 400 content_filter is fatal.
             if resp.status_code in (429,) or resp.status_code >= 500:
                 last_error = err
             else:
@@ -728,6 +763,24 @@ def _apply_provider_updates(current: dict, body: dict) -> None:
                 raise HTTPException(422, detail=_err_payload(
                     "LAST_PROVIDER", f"无法删除最后一个 Provider '{name}'", "至少保留一个 Provider"))
             del providers[name]
+
+    # Refuse to save a routing that would fail at stage init with NO_MODEL.
+    stage_model_keys = {
+        "chunking": "chunking_model",
+        "peeling": "peeling_model",
+        "skillEngine": "skill_engine_model",
+    }
+    for stage, model_key in stage_model_keys.items():
+        provider_name = routers.get(stage)
+        if not provider_name:
+            continue
+        model = str((providers.get(provider_name) or {}).get(model_key) or "").strip()
+        if not model:
+            raise HTTPException(422, detail=_err_payload(
+                "MISSING_STAGE_MODEL",
+                f"阶段 '{stage}' 路由到的 Provider '{provider_name}' 未配置 {model_key}",
+                f"请在 Provider '{provider_name}' 中填写 {model_key} 后再保存",
+            ))
 
 
 @app.post("/api/providers")

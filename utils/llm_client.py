@@ -6,7 +6,13 @@ import os
 import requests
 from config.config import config
 from utils.logger import logger, LLMParsingError
-from utils.retry_client import RetrySession
+from utils.content_filter import is_content_filter_error
+from utils.retry_client import RetrySession, ServerError
+
+
+class LLMContentFilterError(ValueError):
+    """Upstream content-safety refusal (HTTP 400). Retrying cannot succeed."""
+
 
 class LLMClient:
     """
@@ -159,6 +165,13 @@ class LLMClient:
             raise LLMConnectionError(url, e) from e
         except requests.HTTPError as e:
             status = e.response.status_code if e.response is not None else "unknown"
+            body_text = e.response.text if e.response is not None else ""
+            if is_content_filter_error(body_text):
+                raise LLMContentFilterError(
+                    f"[{self.stage}] 上游安全过滤拒绝该请求 (HTTP {status}) — "
+                    f"provider '{self.provider}' 的模型 '{self.model}' 判定请求内容敏感。"
+                    f"重试无效，请切换该阶段的 Provider/模型，或检查当前请求内容。"
+                ) from e
             if status == 401:
                 raise ValueError(
                     f"[{self.stage}] API 认证失败 (HTTP 401) — "
@@ -194,6 +207,16 @@ class LLMClient:
                 f"[{self.stage}] API 请求超时 ({self.timeout}s) — "
                 f"provider '{self.provider}' 响应过慢，可尝试增大 llm.timeout 配置。"
             ) from e
+        except ServerError as e:
+            if is_content_filter_error(str(e)):
+                status_label = str(e).split(":", 1)[0] or "HTTP 5xx"
+                raise LLMContentFilterError(
+                    f"[{self.stage}] 上游安全过滤拒绝该请求 ({status_label}) — "
+                    f"provider '{self.provider}' 的模型 '{self.model}' 判定请求内容敏感。"
+                    f"此类 5xx 拒绝偶发可重试恢复；若持续失败，请切换该阶段的 Provider/模型，"
+                    f"或检查当前请求内容。"
+                ) from e
+            raise
 
         # Parse response body
         try:
@@ -203,6 +226,14 @@ class LLMClient:
                 f"[{self.stage}] LLM 返回了非 JSON 响应体，无法解析。"
                 f"响应前 200 字符: {resp.text[:200]}"
             ) from e
+
+        # Some relays return HTTP 200 with an error envelope in the body.
+        if isinstance(body, dict) and body.get("error") and is_content_filter_error(resp.text):
+            raise LLMContentFilterError(
+                f"[{self.stage}] 上游安全过滤拒绝该请求 (HTTP 200 包裹错误) — "
+                f"provider '{self.provider}' 的模型 '{self.model}' 判定请求内容敏感。"
+                f"重试无效，请切换该阶段的 Provider/模型，或检查当前请求内容。"
+            )
 
         # Validate expected response structure
         try:

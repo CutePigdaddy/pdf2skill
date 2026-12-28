@@ -121,3 +121,46 @@ def test_fresh_run_tags_and_writes_all_references(engine):
     cp = CheckpointManager(out)
     assert "chunk_0001" in cp.state["data"]["summaries"]
     assert "chunk_0002" in cp.state["data"]["summaries"]
+
+
+def test_content_filter_during_tagging_propagates(tmp_path, monkeypatch):
+    from utils.llm_client import LLMContentFilterError
+
+    class FilterLLM:
+        def chat(self, prompt):
+            if "technical indexer" in prompt:
+                raise LLMContentFilterError("安全过滤")
+            return "A great overview.\n[METADATA_DESC: md]"
+
+    monkeypatch.setattr("core.skill_engine.LLMClient", lambda stage: FilterLLM())
+    out = tmp_path / "generated_skills"
+    eng = SkillEngine(out)
+    with pytest.raises(LLMContentFilterError):
+        eng.generate(make_root(leaf("chunk_0001", "alpha")), "Test Book")
+
+
+def test_content_filter_during_name_generation_propagates(engine):
+    from utils.llm_client import LLMContentFilterError
+
+    eng, _fake, _out = engine
+
+    class FilterLLM:
+        def chat(self, prompt):
+            raise LLMContentFilterError("安全过滤")
+
+    eng.llm = FilterLLM()
+    with pytest.raises(LLMContentFilterError):
+        eng._generate_skill_name("Book", "overview", "toc")
+
+
+def test_reference_frontmatter_quotes_unsafe_title(engine):
+    eng, _fake, out = engine
+    ref_dir = out / "references"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    node = leaf("chunk_0001", "body")
+    node.title = "*7.6 注意: 边界"
+    node.parent_path = ["Part: One"]
+    eng._write_reference_file(ref_dir, node)
+    text = (ref_dir / "chunk_0001.md").read_text(encoding="utf-8")
+    assert "title: '*7.6 注意: 边界'" in text
+    assert "parent_path: 'Part: One'" in text

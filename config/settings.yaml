@@ -24,9 +24,9 @@ llm:
     qoder:
       base_url: https://sg.pigdaddy.xyz/v1
       api_key_env: QODER_API_KEY
-      chunking_model: Qwen4-Max
-      peeling_model: DeepSeek-Flash
-      skill_engine_model: DeepSeek-Flash
+      chunking_model: qoder-team/deepseek-flash
+      peeling_model: qoder-team/deepseek-flash
+      skill_engine_model: qoder-team/deepseek-flash
       chunking_reasoning_effort: ''
       peeling_reasoning_effort: ''
       skill_engine_reasoning_effort: ''
@@ -36,6 +36,24 @@ llm:
       chunking_model: glm-5.1
       peeling_model: MiniMax-M2.5
       skill_engine_model: MiniMax-M2.5
+      chunking_reasoning_effort: ''
+      peeling_reasoning_effort: ''
+      skill_engine_reasoning_effort: ''
+    ds:
+      base_url: https://api.deepseek.com/v1
+      api_key_env: DEEPSEEK_API_KEY
+      chunking_model: deepseek-flash
+      peeling_model: deepseek-flash
+      skill_engine_model: deepseek-flash
+      chunking_reasoning_effort: ''
+      peeling_reasoning_effort: ''
+      skill_engine_reasoning_effort: ''
+    mug:
+      base_url: https://api.mugua.link/v1
+      api_key_env: MUGUA_API_KEY
+      chunking_model: ''
+      peeling_model: gpt-6.2-sol
+      skill_engine_model: gpt-6.2-sol
       chunking_reasoning_effort: ''
       peeling_reasoning_effort: ''
       skill_engine_reasoning_effort: ''

@@ -6,6 +6,7 @@ import type { LlmStage } from './llm/llmClient';
 import { LlmClient } from './llm/llmClient';
 import { LlmChunker, type BaseChunk } from './stages/llmChunker';
 import { TreeMerger, ChunkNode } from './stages/treeMerger';
+import { PEEL_CACHE_VERSION } from './stages/peelCache';
 import { SkillEngine } from './stages/skillEngine';
 import { RemoteMinerUClient, LocalMinerUClient, type MinerUProgress } from './mineru/clients';
 import {
@@ -258,6 +259,20 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
     log(
       'warn',
       'Checkpoint inconsistency: tree_merging completed without llm_chunking. Resetting from Stage 2.',
+    );
+  }
+
+  const treeCheckpoint = checkpoint.isStageCompleted('tree_merging')
+    ? checkpoint.getStageData<{ peel_cache_version?: number }>('tree_merging')
+    : undefined;
+  if (
+    checkpoint.isStageCompleted('tree_merging') &&
+    treeCheckpoint?.peel_cache_version !== PEEL_CACHE_VERSION
+  ) {
+    await checkpoint.resetFromStage('tree_merging');
+    log(
+      'warn',
+      `Stage 3 checkpoint was built by an older peel algorithm (expected peel_cache_version=${PEEL_CACHE_VERSION}); rebuilding tree.`,
     );
   }
 
@@ -587,6 +602,7 @@ export async function runPipeline(opts: RunPipelineOptions): Promise<PipelineRes
     } else {
       await checkpoint.markStageCompleted('tree_merging', {
         master_root: masterRoot.toDict(),
+        peel_cache_version: PEEL_CACHE_VERSION,
       });
     }
     stage('peeling', 'done', { percent: 100 });

@@ -3,7 +3,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from tqdm import tqdm
 from utils.logger import logger
-from utils.llm_client import LLMClient
+from utils.llm_client import LLMClient, LLMContentFilterError
 from config.config import config
 
 @dataclass
@@ -69,6 +69,9 @@ class LLMChunker:
                 split_plan = self.llm.parse_json_response(response)
                 bar.update(1)
                 break
+            except LLMContentFilterError:
+                bar.close()
+                raise
             except Exception as e:
                 bar.update(1)
                 logger.warning(f"LLM chunk strategy attempt {attempt + 1} failed: {e}")

@@ -80,3 +80,8 @@ packages/sdk/src/prompts/
 
 # ── Claude Code session files ─────────────────────────────────────
 .claude/
+
+# ── Local tooling / design exploration artifacts ───────────────────
+.superpowers/
+vibe_images/
+.vscode/

@@ -27,15 +27,16 @@ def _raise_mineru_error(err_code, api_msg=""):
         api_msg: Raw error message from the API response.
     """
     code = str(err_code) if err_code else ""
-    if code in ("A0202", "A0211"):
+    if code in ("A0202", "A0211", "-60013", "-NO_TOKEN"):
         raise MinerUAuthError(err_code=code, api_msg=api_msg)
-    elif code in ("-60002", "-60003", "-60004"):
+    elif code in ("-60002", "-60003", "-60004", "-60015", "-60016"):
         raise MinerUFileError(err_code=code, api_msg=api_msg)
     elif code in ("-60005", "-60006"):
         raise MinerUSizeError(err_code=code, api_msg=api_msg)
     elif code in ("-60018", "-60019"):
         raise MinerUQuotaError(err_code=code, api_msg=api_msg)
-    elif code in ("-60007", "-60009", "-60010", "-60001", "-60011"):
+    elif code in ("-60007", "-60009", "-60010", "-60001", "-60011",
+                  "-10001", "-60008", "-60017", "-60020", "-60021", "-60022"):
         raise MinerUServiceError(err_code=code, api_msg=api_msg)
     else:
         raise MinerUAPIError(err_code=code, api_msg=api_msg)
